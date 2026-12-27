@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -58,6 +59,7 @@ struct ProgressPayload {
     eta: String,
     status: String,
     message: String,
+    file_path: String,
 }
 
 fn quality_label(height: u64, fps: u64) -> String {
@@ -94,13 +96,22 @@ fn get_exe_dir() -> String {
 }
 
 #[tauri::command]
-fn open_folder(path: String) -> Result<(), String> {
+fn open_folder(path: String, file_path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("เปิดโฟลเดอร์ไม่ได้: {}", e))?;
+        let clean_file = file_path.trim().replace('/', "\\");
+        if !clean_file.is_empty() && Path::new(&clean_file).exists() {
+            std::process::Command::new("explorer")
+                .args(["/select,", &clean_file])
+                .spawn()
+                .map_err(|e| format!("เปิดหาไฟล์ไม่ได้: {}", e))?;
+        } else {
+            let clean_dir = path.trim().replace('/', "\\");
+            std::process::Command::new("explorer")
+                .arg(&clean_dir)
+                .spawn()
+                .map_err(|e| format!("เปิดโฟลเดอร์ไม่ได้: {}", e))?;
+        }
     }
     Ok(())
 }
@@ -276,6 +287,9 @@ async fn start_download(
         "--newline".into(),
         "--no-playlist".into(),
         "--continue".into(),
+        "--no-simulate".into(),
+        "--print".into(),
+        "after_move:FILEPATH:%(filepath)s".into(),
         "--progress-template".into(),
         "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
     ];
@@ -355,11 +369,16 @@ async fn start_download(
 
     tauri::async_runtime::spawn(async move {
         let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut final_filepath = String::new();
 
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stdout(line_bytes) => {
                     let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                    if let Some(fp) = line.strip_prefix("FILEPATH:") {
+                        final_filepath = fp.trim().to_string();
+                        continue;
+                    }
                     if line.contains('|') {
                         let parts: Vec<&str> = line.split('|').collect();
                         if parts.len() >= 3 {
@@ -396,6 +415,7 @@ async fn start_download(
                                             "downloading".into()
                                         },
                                         message: String::new(),
+                                        file_path: String::new(),
                                     },
                                 );
                             }
@@ -422,6 +442,7 @@ async fn start_download(
                                     eta: String::new(),
                                     status: "paused".into(),
                                     message: "หยุดชั่วคราว".into(),
+                                    file_path: String::new(),
                                 },
                             );
                         }
@@ -435,6 +456,7 @@ async fn start_download(
                                     eta: String::new(),
                                     status: "cancelled".into(),
                                     message: "ยกเลิกแล้ว".into(),
+                                    file_path: String::new(),
                                 },
                             );
                         }
@@ -453,6 +475,7 @@ async fn start_download(
                                     } else {
                                         "ดาวน์โหลดไม่สำเร็จ".into()
                                     },
+                                    file_path: if ok { final_filepath.clone() } else { String::new() },
                                 },
                             );
                         }
