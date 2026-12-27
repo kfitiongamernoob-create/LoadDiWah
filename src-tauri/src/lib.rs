@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -96,18 +98,46 @@ fn get_exe_dir() -> String {
 }
 
 #[tauri::command]
-fn open_folder(path: String, file_path: String) -> Result<(), String> {
+fn open_folder(path: String, file_path: String, title: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let clean_file = file_path.trim().replace('/', "\\");
-        if !clean_file.is_empty() && Path::new(&clean_file).exists() {
-            std::process::Command::new("explorer")
-                .args(["/select,", &clean_file])
+        let mut target_file = file_path.trim().replace('/', "\\");
+        let clean_dir = path.trim().replace('/', "\\");
+
+        if target_file.is_empty() || !Path::new(&target_file).exists() {
+            if let Ok(entries) = std::fs::read_dir(&clean_dir) {
+                let key: String = title
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || (*c >= '\u{0E00}' && *c <= '\u{0E7F}'))
+                    .take(12)
+                    .collect();
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            let clean_name: String = name
+                                .chars()
+                                .filter(|c| {
+                                    c.is_alphanumeric() || (*c >= '\u{0E00}' && *c <= '\u{0E7F}')
+                                })
+                                .collect();
+                            if !key.is_empty() && clean_name.contains(&key) {
+                                target_file = p.to_string_lossy().to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !target_file.is_empty() && Path::new(&target_file).exists() {
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", target_file))
                 .spawn()
                 .map_err(|e| format!("เปิดหาไฟล์ไม่ได้: {}", e))?;
         } else {
-            let clean_dir = path.trim().replace('/', "\\");
-            std::process::Command::new("explorer")
+            std::process::Command::new("explorer.exe")
                 .arg(&clean_dir)
                 .spawn()
                 .map_err(|e| format!("เปิดโฟลเดอร์ไม่ได้: {}", e))?;
@@ -165,6 +195,7 @@ async fn fetch_video_info(
         .shell()
         .sidecar("yt-dlp")
         .map_err(|e| format!("ไม่พบเอนจิน yt-dlp: {}", e))?
+        .env("PYTHONIOENCODING", "utf-8")
         .args(args)
         .output()
         .await
@@ -349,6 +380,7 @@ async fn start_download(
         .shell()
         .sidecar("yt-dlp")
         .map_err(|e| format!("เปิด yt-dlp ไม่ได้: {}", e))?
+        .env("PYTHONIOENCODING", "utf-8")
         .args(args)
         .spawn()
         .map_err(|e| format!("เริ่มดาวน์โหลดไม่ได้: {}", e))?;
@@ -475,7 +507,11 @@ async fn start_download(
                                     } else {
                                         "ดาวน์โหลดไม่สำเร็จ".into()
                                     },
-                                    file_path: if ok { final_filepath.clone() } else { String::new() },
+                                    file_path: if ok {
+                                        final_filepath.clone()
+                                    } else {
+                                        String::new()
+                                    },
                                 },
                             );
                         }
