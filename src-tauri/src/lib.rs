@@ -9,6 +9,7 @@ use tauri_plugin_shell::ShellExt;
 #[derive(Serialize, Clone)]
 pub struct QualityOption {
     height: u64,
+    fps: u64,
     label: String,
     est_size_bytes: u64,
 }
@@ -19,6 +20,7 @@ pub struct VideoInfo {
     uploader: String,
     thumbnail: String,
     duration_str: String,
+    duration_sec: f64,
     qualities: Vec<QualityOption>,
     audio_size_bytes: u64,
 }
@@ -28,8 +30,10 @@ pub struct DownloadRequest {
     id: String,
     url: String,
     height: u64,
+    fps: u64,
     quality_label: String,
     format: String,
+    audio_quality: String,
     output_dir: String,
     speed_limit: String,
     browser: String,
@@ -45,14 +49,29 @@ struct ProgressPayload {
     message: String,
 }
 
-fn quality_label(height: u64) -> String {
-    match height {
+fn quality_label(height: u64, fps: u64) -> String {
+    let base = match height {
         h if h >= 4320 => format!("8K ({}p)", h),
         h if h >= 2160 => format!("4K ({}p)", h),
         h if h >= 1440 => format!("2K ({}p)", h),
         h if h >= 1080 => format!("Full HD ({}p)", h),
         h if h >= 720 => format!("HD ({}p)", h),
         h => format!("{}p", h),
+    };
+    format!("{} {}fps", base, fps)
+}
+
+fn normalize_fps(raw_fps: f64) -> u64 {
+    if raw_fps >= 55.0 {
+        60
+    } else if raw_fps >= 45.0 {
+        50
+    } else if raw_fps >= 28.0 {
+        30
+    } else if raw_fps > 0.0 {
+        raw_fps.round() as u64
+    } else {
+        30
     }
 }
 
@@ -61,6 +80,18 @@ fn get_exe_dir() -> String {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
         .unwrap_or_default()
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("เปิดโฟลเดอร์ไม่ได้: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -134,7 +165,8 @@ async fn fetch_video_info(
         }
     }
 
-    let mut heights: BTreeMap<u64, u64> = BTreeMap::new();
+    // แยกตามทั้ง (ความละเอียด, FPS) ที่มีจริงในคลิป
+    let mut combos: BTreeMap<(u64, u64), u64> = BTreeMap::new();
     for f in &formats {
         let vcodec = f["vcodec"].as_str().unwrap_or("none");
         if vcodec == "none" {
@@ -144,6 +176,7 @@ async fn fetch_video_info(
             if h < 240 {
                 continue;
             }
+            let fps = normalize_fps(f["fps"].as_f64().unwrap_or(30.0));
             let v_size = f["filesize"]
                 .as_u64()
                 .or_else(|| f["filesize_approx"].as_u64())
@@ -155,8 +188,8 @@ async fn fetch_video_info(
                     ((vbr * 1000.0 / 8.0) * duration_sec) as u64
                 });
             let total = v_size + best_audio_size;
-            heights
-                .entry(h)
+            combos
+                .entry((h, fps))
                 .and_modify(|e| {
                     if total > *e {
                         *e = total;
@@ -166,12 +199,13 @@ async fn fetch_video_info(
         }
     }
 
-    let mut qualities: Vec<QualityOption> = heights
+    let mut qualities: Vec<QualityOption> = combos
         .into_iter()
         .rev()
-        .map(|(h, sz)| QualityOption {
+        .map(|((h, fps), sz)| QualityOption {
             height: h,
-            label: quality_label(h),
+            fps,
+            label: quality_label(h, fps),
             est_size_bytes: sz,
         })
         .collect();
@@ -179,6 +213,7 @@ async fn fetch_video_info(
     if qualities.is_empty() {
         qualities.push(QualityOption {
             height: 1080,
+            fps: 30,
             label: "Best Available".to_string(),
             est_size_bytes: 0,
         });
@@ -189,6 +224,7 @@ async fn fetch_video_info(
         uploader,
         thumbnail,
         duration_str,
+        duration_sec,
         qualities,
         audio_size_bytes: best_audio_size,
     })
@@ -223,17 +259,23 @@ async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), Stri
     args.push(out_tmpl);
 
     if req.format == "mp3" {
+        let aq = if req.audio_quality.trim().is_empty() {
+            "320K".to_string()
+        } else {
+            req.audio_quality.trim().to_string()
+        };
         args.extend([
             "-x".into(),
             "--audio-format".into(),
             "mp3".into(),
             "--audio-quality".into(),
-            "0".into(),
+            aq,
         ]);
     } else {
+        let fps_cap = if req.fps > 0 { req.fps + 2 } else { 62 };
         let fmt_selector = format!(
-            "bestvideo[height<={}]+bestaudio/best[height<={}]",
-            req.height, req.height
+            "bestvideo[height<={}][fps<={}]+bestaudio/bestvideo[height<={}]+bestaudio/best[height<={}]",
+            req.height, fps_cap, req.height, req.height
         );
         args.extend([
             "-f".into(),
@@ -353,7 +395,11 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![fetch_video_info, start_download])
+        .invoke_handler(tauri::generate_handler![
+            fetch_video_info,
+            start_download,
+            open_folder
+        ])
         .run(tauri::generate_context!())
         .expect("error while running LoadDiWah");
 }
