@@ -56,18 +56,26 @@ fn quality_label(height: u64) -> String {
     }
 }
 
+fn get_exe_dir() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 async fn fetch_video_info(
     app: AppHandle,
     url: String,
     browser: String,
 ) -> Result<VideoInfo, String> {
-    let mut args: Vec<String> = vec![
-        "-J".into(),
-        "--no-playlist".into(),
-        "--extractor-args".into(),
-        "youtube:player_client=android_vr,tv,ios,web".into(),
-    ];
+    let exe_dir = get_exe_dir();
+    let mut args: Vec<String> = vec!["-J".into(), "--no-playlist".into()];
+
+    if !exe_dir.is_empty() {
+        args.push("--js-runtimes".into());
+        args.push(format!("deno:{}\\deno.exe", exe_dir));
+    }
 
     if !browser.trim().is_empty() {
         args.push("--cookies-from-browser".into());
@@ -188,28 +196,25 @@ async fn fetch_video_info(
 
 #[tauri::command]
 async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), String> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
-        .unwrap_or_default();
+    let exe_dir = get_exe_dir();
 
     let mut args: Vec<String> = vec![
         "--newline".into(),
         "--no-playlist".into(),
-        "--extractor-args".into(),
-        "youtube:player_client=android_vr,tv,ios,web".into(),
         "--progress-template".into(),
         "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
     ];
 
+    if !exe_dir.is_empty() {
+        args.push("--js-runtimes".into());
+        args.push(format!("deno:{}\\deno.exe", exe_dir));
+        args.push("--ffmpeg-location".into());
+        args.push(exe_dir);
+    }
+
     if !req.browser.trim().is_empty() {
         args.push("--cookies-from-browser".into());
         args.push(req.browser.trim().to_string());
-    }
-
-    if !exe_dir.is_empty() {
-        args.push("--ffmpeg-location".into());
-        args.push(exe_dir);
     }
 
     let clean_label = req.quality_label.replace(' ', "_");
