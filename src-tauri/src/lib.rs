@@ -32,6 +32,7 @@ pub struct DownloadRequest {
     format: String,
     output_dir: String,
     speed_limit: String,
+    browser: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -56,19 +57,37 @@ fn quality_label(height: u64) -> String {
 }
 
 #[tauri::command]
-async fn fetch_video_info(app: AppHandle, url: String) -> Result<VideoInfo, String> {
+async fn fetch_video_info(
+    app: AppHandle,
+    url: String,
+    browser: String,
+) -> Result<VideoInfo, String> {
+    let mut args: Vec<String> = vec![
+        "-J".into(),
+        "--no-playlist".into(),
+        "--extractor-args".into(),
+        "youtube:player_client=android_vr,tv,ios,web".into(),
+    ];
+
+    if !browser.trim().is_empty() {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.trim().to_string());
+    }
+
+    args.push(url);
+
     let output = app
         .shell()
         .sidecar("yt-dlp")
         .map_err(|e| format!("ไม่พบเอนจิน yt-dlp: {}", e))?
-        .args(["-J", "--no-playlist", &url])
+        .args(args)
         .output()
         .await
         .map_err(|e| format!("ดึงข้อมูลคลิปไม่สำเร็จ: {}", e))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ลิงก์ไม่ถูกต้องหรือดึงข้อมูลไม่ได้: {}", err));
+        return Err(format!("ดึงข้อมูลคลิปไม่ได้: {}", err));
     }
 
     let json: Value = serde_json::from_slice(&output.stdout)
@@ -177,9 +196,16 @@ async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), Stri
     let mut args: Vec<String> = vec![
         "--newline".into(),
         "--no-playlist".into(),
+        "--extractor-args".into(),
+        "youtube:player_client=android_vr,tv,ios,web".into(),
         "--progress-template".into(),
         "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
     ];
+
+    if !req.browser.trim().is_empty() {
+        args.push("--cookies-from-browser".into());
+        args.push(req.browser.trim().to_string());
+    }
 
     if !exe_dir.is_empty() {
         args.push("--ffmpeg-location".into());
