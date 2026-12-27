@@ -168,6 +168,7 @@
       await invoke("open_folder", {
         path: job.outputDir ?? "",
         filePath: job.filePath ?? "",
+        title: job.title ?? "",
       });
     } catch (e: any) {
       showError(String(e));
@@ -406,7 +407,7 @@
 <div class="app" data-theme={theme}>
   <header class="topbar glass">
     <div class="brand">
-      <div class="logo-badge">⬇</div>
+      <img src="/app-icon.png" alt="LoadDiWah" class="logo-img" />
       <div>
         <h1>LoadDiWah</h1>
         <span class="subtitle">Lossless YouTube Downloader</span>
@@ -662,11 +663,9 @@
     padding: 10px 14px; border-radius: 18px; margin-bottom: 16px;
   }
   .brand { display: flex; align-items: center; gap: 10px; }
-  .logo-badge {
-    width: 36px; height: 36px; border-radius: 11px;
-    background: linear-gradient(135deg, #ff2d55, #ff5e3a);
-    color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 17px;
-    box-shadow: 0 4px 14px rgba(255, 45, 85, 0.4);
+  .logo-img {
+    width: 38px; height: 38px; border-radius: 10px; object-fit: cover;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   }
   h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.3px; }
   .subtitle { font-size: 11px; color: var(--sub); }
