@@ -38,6 +38,7 @@
   let theme = $state<"dark" | "light">("dark");
   let outputDir = $state<string>("");
   let speedLimit = $state<string>("");
+  let browserCookies = $state<string>("");
   let isAnalyzing = $state<boolean>(false);
   let errorToast = $state<string>("");
 
@@ -72,7 +73,13 @@
 
   function showError(msg: string) {
     errorToast = msg;
-    setTimeout(() => (errorToast = ""), 4500);
+    setTimeout(() => {
+      if (errorToast === msg) errorToast = "";
+    }, 7000);
+  }
+
+  function saveBrowser() {
+    localStorage.setItem("loaddiwah_browser", browserCookies);
   }
 
   async function pickFolder() {
@@ -92,7 +99,10 @@
       }
       isAnalyzing = true;
       pendingUrl = clip;
-      const info = await invoke<VideoInfo>("fetch_video_info", { url: clip });
+      const info = await invoke<VideoInfo>("fetch_video_info", {
+        url: clip,
+        browser: browserCookies,
+      });
       videoInfo = info;
       selectedHeight = info.qualities[0]?.height ?? 1080;
       selectedFormat = "mp4";
@@ -145,6 +155,7 @@
           format: fmtToLoad,
           output_dir: outputDir,
           speed_limit: speedLimit,
+          browser: browserCookies,
         },
       });
     } catch (e: any) {
@@ -186,6 +197,8 @@
     if (savedDir) outputDir = savedDir;
     const savedTheme = localStorage.getItem("loaddiwah_theme") as "dark" | "light" | null;
     if (savedTheme) theme = savedTheme;
+    const savedBrowser = localStorage.getItem("loaddiwah_browser");
+    if (savedBrowser) browserCookies = savedBrowser;
 
     const unlistenPromise = listen<any>("download-progress", (event) => {
       const p = event.payload;
@@ -202,8 +215,6 @@
           : j
       );
     });
-
-    checkForUpdates(true);
 
     return () => {
       unlistenPromise.then((fn) => fn());
@@ -231,6 +242,14 @@
         📁 {outputDir ? outputDir.split("\\").pop() : "เลือกที่เก็บไฟล์"}
       </button>
 
+      <select class="pill-select" bind:value={browserCookies} onchange={saveBrowser} title="ใช้คุกกี้จากบราวเซอร์ (กรณีติดกันบอท YouTube)">
+        <option value="">🍪 โหมด: ออโต้</option>
+        <option value="edge">🍪 Edge</option>
+        <option value="chrome">🍪 Chrome</option>
+        <option value="firefox">🍪 Firefox</option>
+        <option value="brave">🍪 Brave</option>
+      </select>
+
       <select class="pill-select" bind:value={speedLimit} title="จำกัดความเร็วโหลด">
         <option value="">⚡ สปีด: อิสระ</option>
         <option value="20M">⚡ สูงสุด 20 MB/s</option>
@@ -238,16 +257,6 @@
         <option value="5M">⚡ สูงสุด 5 MB/s</option>
         <option value="2M">⚡ สูงสุด 2 MB/s</option>
       </select>
-
-      <button class="pill-btn" onclick={() => checkForUpdates(false)} disabled={updateState !== "idle"}>
-        {#if updateState === "downloading"}
-          🔄 อัปเดต {updatePercent}%
-        {:else if updateState === "checking"}
-          🔄 เช็กอัปเดต...
-        {:else}
-          ✨ อัปเดต
-        {/if}
-      </button>
 
       <button class="icon-btn" onclick={toggleTheme} title="สลับธีมมืด/สว่าง">
         {theme === "dark" ? "☀️" : "🌙"}
@@ -346,7 +355,10 @@
   {/if}
 
   {#if errorToast}
-    <div class="toast">{errorToast}</div>
+    <div class="toast" onclick={() => (errorToast = "")} role="button" tabindex="0">
+      <div class="toast-text">{errorToast}</div>
+      <span class="toast-close">✕</span>
+    </div>
   {/if}
 </div>
 
@@ -391,12 +403,13 @@
   }
   h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.3px; }
   .subtitle { font-size: 11px; color: var(--sub); }
-  .actions { display: flex; align-items: center; gap: 8px; }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pill-btn, .pill-select, .icon-btn {
     background: var(--card); color: var(--text); border: 1px solid var(--border);
     border-radius: 999px; padding: 7px 13px; font-size: 12px; cursor: pointer;
     transition: transform 0.15s ease;
   }
+  .pill-select option { background: #1c1c1e; color: #fff; }
   .pill-btn:hover, .icon-btn:hover { transform: translateY(-1px); }
   .hero { display: flex; flex-direction: column; align-items: center; margin-bottom: 18px; }
   .smash-btn {
@@ -458,9 +471,13 @@
   .confirm-btn { background: var(--accent); border: none; color: #fff; padding: 9px 20px; border-radius: 12px; font-weight: 700; cursor: pointer; }
   .toast {
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-    background: #1c1c1e; color: #fff; padding: 10px 18px; border-radius: 999px;
-    font-size: 13px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); z-index: 100;
+    background: #1c1c1e; color: #fff; padding: 12px 18px; border-radius: 16px;
+    font-size: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); z-index: 100;
+    max-width: 82vw; max-height: 140px; overflow-y: auto; display: flex; gap: 12px; align-items: flex-start; cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.12);
   }
+  .toast-text { flex: 1; line-height: 1.4; user-select: text; }
+  .toast-close { opacity: 0.6; font-weight: 700; }
   .spinner {
     width: 14px; height: 14px; border: 2px solid rgba(255, 255, 255, 0.4);
     border-top-color: #fff; border-radius: 50%; animation: spin 0.7s linear infinite;
