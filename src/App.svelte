@@ -26,15 +26,20 @@
 
   interface DownloadJob {
     id: string;
+    url: string;
     title: string;
     thumbnail: string;
+    height: number;
+    fps: number;
     quality: string;
     format: string;
+    rawFormat: string;
+    audioQuality: string;
     outputDir: string;
     percent: number;
     speed: string;
     eta: string;
-    status: "downloading" | "merging" | "done" | "error";
+    status: "downloading" | "merging" | "paused" | "done" | "error" | "cancelled";
     message: string;
   }
 
@@ -80,7 +85,7 @@
   function estimateMp3Bytes(kbps: number): number {
     if (!videoInfo) return 0;
     if (videoInfo.duration_sec > 0) {
-      return Math.round((kbps * 1000 / 8) * videoInfo.duration_sec);
+      return Math.round(((kbps * 1000) / 8) * videoInfo.duration_sec);
     }
     return videoInfo.audio_size_bytes;
   }
@@ -166,8 +171,55 @@
   }
 
   function clearHistory() {
-    jobs = jobs.filter((j) => j.status === "downloading" || j.status === "merging");
+    jobs = jobs.filter((j) => j.status === "downloading" || j.status === "merging" || j.status === "paused");
     saveJobsToStorage(jobs);
+  }
+
+  async function pauseJob(job: DownloadJob) {
+    try {
+      await invoke("pause_download", { id: job.id });
+    } catch (e: any) {
+      showError(String(e));
+    }
+  }
+
+  async function resumeJob(job: DownloadJob) {
+    jobs = jobs.map((j) =>
+      j.id === job.id ? { ...j, status: "downloading", speed: "กำลังโหลดต่อ...", eta: "--:--", message: "" } : j
+    );
+    try {
+      await invoke("start_download", {
+        req: {
+          id: job.id,
+          url: job.url,
+          height: job.height,
+          fps: job.fps,
+          quality_label: job.quality,
+          format: job.rawFormat,
+          audio_quality: job.audioQuality,
+          output_dir: job.outputDir,
+          speed_limit: speedLimit,
+          browser: browserCookies,
+        },
+      });
+    } catch (e: any) {
+      showError(String(e));
+    }
+  }
+
+  async function cancelJob(job: DownloadJob) {
+    if (job.status === "paused") {
+      jobs = jobs.map((j) =>
+        j.id === job.id ? { ...j, status: "cancelled", message: "ยกเลิกแล้ว", percent: 0 } : j
+      );
+      saveJobsToStorage(jobs);
+      return;
+    }
+    try {
+      await invoke("cancel_download", { id: job.id });
+    } catch (e: any) {
+      showError(String(e));
+    }
   }
 
   async function pasteAndAnalyze() {
@@ -210,13 +262,24 @@
     const id = crypto.randomUUID();
     const targetDir = outputDir;
 
+    const urlToLoad = pendingUrl;
+    const heightToLoad = selectedHeight;
+    const fpsToLoad = selectedFps;
+    const fmtToLoad = selectedFormat;
+    const audioQToLoad = selectedAudioQuality;
+
     jobs = [
       {
         id,
+        url: urlToLoad,
         title: videoInfo.title,
         thumbnail: videoInfo.thumbnail,
+        height: heightToLoad,
+        fps: fpsToLoad,
         quality: qualityLabel,
-        format: selectedFormat.toUpperCase(),
+        format: fmtToLoad.toUpperCase(),
+        rawFormat: fmtToLoad,
+        audioQuality: audioQToLoad,
         outputDir: targetDir,
         percent: 0,
         speed: "กำลังเริ่ม...",
@@ -227,12 +290,6 @@
       ...jobs,
     ];
     saveJobsToStorage(jobs);
-
-    const urlToLoad = pendingUrl;
-    const heightToLoad = selectedHeight;
-    const fpsToLoad = selectedFps;
-    const fmtToLoad = selectedFormat;
-    const audioQToLoad = selectedAudioQuality;
     videoInfo = null;
 
     try {
@@ -303,7 +360,7 @@
         const parsed: DownloadJob[] = JSON.parse(savedJobs);
         jobs = parsed.map((j) =>
           j.status === "downloading" || j.status === "merging"
-            ? { ...j, status: "error", message: "ถูกหยุดตอนปิดโปรแกรม" }
+            ? { ...j, status: "paused", message: "หยุดชั่วคราว (กดโหลดต่อได้)" }
             : j
         );
       } catch {}
@@ -317,7 +374,7 @@
         if (p.status === "done" && j.status !== "done") finishedNow = true;
         return {
           ...j,
-          percent: p.percent,
+          percent: p.percent >= 0 ? p.percent : j.percent,
           speed: p.speed || j.speed,
           eta: p.eta || j.eta,
           status: p.status,
@@ -327,7 +384,7 @@
       if (finishedNow) {
         playDoneSound();
         saveJobsToStorage(jobs);
-      } else if (p.status === "error") {
+      } else if (p.status === "error" || p.status === "paused" || p.status === "cancelled") {
         saveJobsToStorage(jobs);
       }
     });
@@ -404,7 +461,7 @@
 
   <div class="queue-header">
     <span>รายการดาวน์โหลด ({jobs.length})</span>
-    {#if jobs.some((j) => j.status === "done" || j.status === "error")}
+    {#if jobs.some((j) => j.status === "done" || j.status === "error" || j.status === "cancelled")}
       <button class="clear-btn" onclick={clearHistory}>🗑️ เคลียร์ประวัติ</button>
     {/if}
   </div>
@@ -425,24 +482,40 @@
                 <span>{job.speed} • เหลือ {job.eta}</span>
               {:else if job.status === "merging"}
                 <span>⚙️ กำลังรวมภาพและเสียง (Lossless)...</span>
+              {:else if job.status === "paused"}
+                <span class="paused">⏸ หยุดชั่วคราว ({Math.round(job.percent)}%)</span>
               {:else if job.status === "done"}
                 <span class="ok">✅ โหลดเสร็จแล้ว</span>
+              {:else if job.status === "cancelled"}
+                <span class="muted">🚫 ยกเลิกแล้ว</span>
               {:else}
                 <span class="err">❌ {job.message}</span>
               {/if}
             </div>
             <div class="bar-bg">
-              <div class="bar-fill" class:done={job.status === "done"} style="width: {job.percent}%"></div>
+              <div
+                class="bar-fill"
+                class:done={job.status === "done"}
+                class:paused-bar={job.status === "paused"}
+                style="width: {job.percent}%"
+              ></div>
             </div>
           </div>
 
           <div class="job-right">
-            {#if job.status === "done"}
+            {#if job.status === "downloading" || job.status === "merging"}
+              <div class="pct">{Math.round(job.percent)}%</div>
+              <button class="ctrl-btn pause" onclick={() => pauseJob(job)} title="หยุดชั่วคราว">⏸</button>
+              <button class="ctrl-btn cancel" onclick={() => cancelJob(job)} title="ยกเลิกการโหลด">✕</button>
+            {:else if job.status === "paused"}
+              <button class="ctrl-btn resume" onclick={() => resumeJob(job)} title="โหลดต่อจากเดิม">▶ โหลดต่อ</button>
+              <button class="ctrl-btn cancel" onclick={() => cancelJob(job)} title="ยกเลิก">✕</button>
+            {:else if job.status === "done"}
               <button class="open-btn" onclick={() => openJobFolder(job.outputDir)} title="เปิดโฟลเดอร์เก็บไฟล์">
                 📂 เปิดโฟลเดอร์
               </button>
             {:else}
-              <div class="pct">{Math.round(job.percent)}%</div>
+              <button class="ctrl-btn resume" onclick={() => resumeJob(job)} title="ลองโหลดใหม่">↻ ลองใหม่</button>
             {/if}
           </div>
         </div>
@@ -633,11 +706,23 @@
   .tag { background: rgba(255, 45, 85, 0.18); color: var(--accent); padding: 2px 7px; border-radius: 6px; font-weight: 600; }
   .ok { color: #30d158; font-weight: 600; }
   .err { color: #ff453a; font-weight: 600; }
+  .paused { color: #ff9f0a; font-weight: 600; }
+  .muted { color: var(--sub); font-weight: 600; }
   .bar-bg { height: 6px; background: rgba(128, 128, 140, 0.22); border-radius: 999px; overflow: hidden; }
   .bar-fill { height: 100%; background: linear-gradient(90deg, #ff2d55, #ff9f0a); border-radius: 999px; transition: width 0.16s linear; }
   .bar-fill.done { background: #30d158; }
-  .job-right { display: flex; align-items: center; }
-  .pct { font-size: 14px; font-weight: 700; width: 46px; text-align: right; }
+  .bar-fill.paused-bar { background: #ff9f0a; opacity: 0.7; }
+  .job-right { display: flex; align-items: center; gap: 6px; }
+  .pct { font-size: 13px; font-weight: 700; min-width: 38px; text-align: right; }
+  .ctrl-btn {
+    border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 700;
+    cursor: pointer; border: 1px solid var(--border); white-space: nowrap;
+    transition: transform 0.12s ease;
+  }
+  .ctrl-btn:hover { transform: translateY(-1px); }
+  .ctrl-btn.pause { background: rgba(255, 159, 10, 0.16); color: #ff9f0a; border-color: rgba(255, 159, 10, 0.35); }
+  .ctrl-btn.resume { background: rgba(10, 132, 255, 0.18); color: #0a84ff; border-color: rgba(10, 132, 255, 0.35); }
+  .ctrl-btn.cancel { background: rgba(255, 69, 58, 0.16); color: #ff453a; border-color: rgba(255, 69, 58, 0.35); }
   .open-btn {
     background: rgba(48, 209, 88, 0.16); color: #30d158; border: 1px solid rgba(48, 209, 88, 0.35);
     border-radius: 10px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
