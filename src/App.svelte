@@ -9,6 +9,7 @@
 
   interface QualityOption {
     height: number;
+    fps: number;
     label: string;
     est_size_bytes: number;
   }
@@ -18,6 +19,7 @@
     uploader: string;
     thumbnail: string;
     duration_str: string;
+    duration_sec: number;
     qualities: QualityOption[];
     audio_size_bytes: number;
   }
@@ -28,6 +30,7 @@
     thumbnail: string;
     quality: string;
     format: string;
+    outputDir: string;
     percent: number;
     speed: string;
     eta: string;
@@ -35,17 +38,27 @@
     message: string;
   }
 
+  const audioQualities = [
+    { value: "320K", label: "320 kbps", sub: "ดีที่สุด", kbps: 320 },
+    { value: "256K", label: "256 kbps", sub: "คุณภาพสูง", kbps: 256 },
+    { value: "192K", label: "192 kbps", sub: "มาตรฐาน", kbps: 192 },
+    { value: "128K", label: "128 kbps", sub: "ไฟล์เล็ก", kbps: 128 },
+  ];
+
   let theme = $state<"dark" | "light">("dark");
   let outputDir = $state<string>("");
   let speedLimit = $state<string>("");
   let browserCookies = $state<string>("");
+  let soundEnabled = $state<boolean>(true);
   let isAnalyzing = $state<boolean>(false);
   let errorToast = $state<string>("");
 
   let pendingUrl = $state<string>("");
   let videoInfo = $state<VideoInfo | null>(null);
   let selectedHeight = $state<number>(1080);
+  let selectedFps = $state<number>(60);
   let selectedFormat = $state<"mp4" | "mkv" | "webm" | "mp3">("mp4");
+  let selectedAudioQuality = $state<string>("320K");
 
   let jobs = $state<DownloadJob[]>([]);
 
@@ -64,12 +77,50 @@
     return `~${val.toFixed(1)} ${units[i]}`;
   }
 
+  function estimateMp3Bytes(kbps: number): number {
+    if (!videoInfo) return 0;
+    if (videoInfo.duration_sec > 0) {
+      return Math.round((kbps * 1000 / 8) * videoInfo.duration_sec);
+    }
+    return videoInfo.audio_size_bytes;
+  }
+
   let currentEstSize = $derived.by(() => {
     if (!videoInfo) return "";
-    if (selectedFormat === "mp3") return formatBytes(videoInfo.audio_size_bytes);
-    const q = videoInfo.qualities.find((x) => x.height === selectedHeight);
+    if (selectedFormat === "mp3") {
+      const aq = audioQualities.find((x) => x.value === selectedAudioQuality) ?? audioQualities[0];
+      return formatBytes(estimateMp3Bytes(aq.kbps));
+    }
+    const q = videoInfo.qualities.find((x) => x.height === selectedHeight && x.fps === selectedFps);
     return formatBytes(q?.est_size_bytes ?? 0);
   });
+
+  function saveJobsToStorage(list: DownloadJob[]) {
+    try {
+      localStorage.setItem("loaddiwah_jobs", JSON.stringify(list.slice(0, 100)));
+    } catch {}
+  }
+
+  function playDoneSound() {
+    if (!soundEnabled) return;
+    try {
+      const ctx = new AudioContext();
+      const now = ctx.currentTime;
+      [880, 1318.5].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.11);
+        gain.gain.exponentialRampToValueAtTime(0.14, now + idx * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.42);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.11);
+        osc.stop(now + idx * 0.11 + 0.45);
+      });
+    } catch {}
+  }
 
   function showError(msg: string) {
     errorToast = msg;
@@ -82,12 +133,41 @@
     localStorage.setItem("loaddiwah_browser", browserCookies);
   }
 
+  function saveSpeed() {
+    localStorage.setItem("loaddiwah_speed", speedLimit);
+  }
+
+  function toggleSound() {
+    soundEnabled = !soundEnabled;
+    localStorage.setItem("loaddiwah_sound", soundEnabled ? "1" : "0");
+    if (soundEnabled) playDoneSound();
+  }
+
+  function toggleTheme() {
+    theme = theme === "dark" ? "light" : "dark";
+    localStorage.setItem("loaddiwah_theme", theme);
+  }
+
   async function pickFolder() {
     const selected = await open({ directory: true, multiple: false, title: "เลือกโฟลเดอร์เก็บไฟล์" });
     if (typeof selected === "string") {
       outputDir = selected;
       localStorage.setItem("loaddiwah_dir", selected);
     }
+  }
+
+  async function openJobFolder(dir: string) {
+    if (!dir) return;
+    try {
+      await invoke("open_folder", { path: dir });
+    } catch (e: any) {
+      showError(String(e));
+    }
+  }
+
+  function clearHistory() {
+    jobs = jobs.filter((j) => j.status === "downloading" || j.status === "merging");
+    saveJobsToStorage(jobs);
   }
 
   async function pasteAndAnalyze() {
@@ -105,6 +185,7 @@
       });
       videoInfo = info;
       selectedHeight = info.qualities[0]?.height ?? 1080;
+      selectedFps = info.qualities[0]?.fps ?? 30;
       selectedFormat = "mp4";
     } catch (e: any) {
       showError(String(e));
@@ -120,9 +201,14 @@
       if (!outputDir) return;
     }
 
-    const q = videoInfo.qualities.find((x) => x.height === selectedHeight);
-    const qualityLabel = selectedFormat === "mp3" ? "MP3 320k" : (q?.label ?? `${selectedHeight}p`);
+    const q = videoInfo.qualities.find((x) => x.height === selectedHeight && x.fps === selectedFps);
+    const aq = audioQualities.find((x) => x.value === selectedAudioQuality) ?? audioQualities[0];
+    const qualityLabel =
+      selectedFormat === "mp3"
+        ? `MP3 ${aq.label}`
+        : (q?.label ?? `${selectedHeight}p ${selectedFps}fps`);
     const id = crypto.randomUUID();
+    const targetDir = outputDir;
 
     jobs = [
       {
@@ -131,6 +217,7 @@
         thumbnail: videoInfo.thumbnail,
         quality: qualityLabel,
         format: selectedFormat.toUpperCase(),
+        outputDir: targetDir,
         percent: 0,
         speed: "กำลังเริ่ม...",
         eta: "--:--",
@@ -139,10 +226,13 @@
       },
       ...jobs,
     ];
+    saveJobsToStorage(jobs);
 
     const urlToLoad = pendingUrl;
     const heightToLoad = selectedHeight;
+    const fpsToLoad = selectedFps;
     const fmtToLoad = selectedFormat;
+    const audioQToLoad = selectedAudioQuality;
     videoInfo = null;
 
     try {
@@ -151,9 +241,11 @@
           id,
           url: urlToLoad,
           height: heightToLoad,
+          fps: fpsToLoad,
           quality_label: qualityLabel,
           format: fmtToLoad,
-          output_dir: outputDir,
+          audio_quality: audioQToLoad,
+          output_dir: targetDir,
           speed_limit: speedLimit,
           browser: browserCookies,
         },
@@ -200,21 +292,44 @@
     if (savedTheme) theme = savedTheme;
     const savedBrowser = localStorage.getItem("loaddiwah_browser");
     if (savedBrowser) browserCookies = savedBrowser;
+    const savedSpeed = localStorage.getItem("loaddiwah_speed");
+    if (savedSpeed !== null) speedLimit = savedSpeed;
+    const savedSound = localStorage.getItem("loaddiwah_sound");
+    if (savedSound !== null) soundEnabled = savedSound === "1";
+
+    const savedJobs = localStorage.getItem("loaddiwah_jobs");
+    if (savedJobs) {
+      try {
+        const parsed: DownloadJob[] = JSON.parse(savedJobs);
+        jobs = parsed.map((j) =>
+          j.status === "downloading" || j.status === "merging"
+            ? { ...j, status: "error", message: "ถูกหยุดตอนปิดโปรแกรม" }
+            : j
+        );
+      } catch {}
+    }
 
     const unlistenPromise = listen<any>("download-progress", (event) => {
       const p = event.payload;
-      jobs = jobs.map((j) =>
-        j.id === p.id
-          ? {
-              ...j,
-              percent: p.percent,
-              speed: p.speed || j.speed,
-              eta: p.eta || j.eta,
-              status: p.status,
-              message: p.message,
-            }
-          : j
-      );
+      let finishedNow = false;
+      jobs = jobs.map((j) => {
+        if (j.id !== p.id) return j;
+        if (p.status === "done" && j.status !== "done") finishedNow = true;
+        return {
+          ...j,
+          percent: p.percent,
+          speed: p.speed || j.speed,
+          eta: p.eta || j.eta,
+          status: p.status,
+          message: p.message,
+        };
+      });
+      if (finishedNow) {
+        playDoneSound();
+        saveJobsToStorage(jobs);
+      } else if (p.status === "error") {
+        saveJobsToStorage(jobs);
+      }
     });
 
     checkForUpdates(true);
@@ -223,15 +338,10 @@
       unlistenPromise.then((fn) => fn());
     };
   });
-
-  function toggleTheme() {
-    theme = theme === "dark" ? "light" : "dark";
-    localStorage.setItem("loaddiwah_theme", theme);
-  }
 </script>
 
 <div class="app" data-theme={theme}>
-  <header class="topbar">
+  <header class="topbar glass">
     <div class="brand">
       <div class="logo-badge">⬇</div>
       <div>
@@ -245,7 +355,7 @@
         📁 {outputDir ? outputDir.split("\\").pop() : "เลือกที่เก็บไฟล์"}
       </button>
 
-      <select class="pill-select" bind:value={browserCookies} onchange={saveBrowser} title="ใช้คุกกี้จากบราวเซอร์ (กรณีติดกันบอท YouTube)">
+      <select class="pill-select" bind:value={browserCookies} onchange={saveBrowser} title="ใช้คุกกี้จากบราวเซอร์">
         <option value="">🍪 โหมด: ออโต้</option>
         <option value="edge">🍪 Edge</option>
         <option value="chrome">🍪 Chrome</option>
@@ -253,7 +363,7 @@
         <option value="brave">🍪 Brave</option>
       </select>
 
-      <select class="pill-select" bind:value={speedLimit} title="จำกัดความเร็วโหลด">
+      <select class="pill-select" bind:value={speedLimit} onchange={saveSpeed} title="จำกัดความเร็วโหลด">
         <option value="">⚡ สปีด: อิสระ</option>
         <option value="20M">⚡ สูงสุด 20 MB/s</option>
         <option value="10M">⚡ สูงสุด 10 MB/s</option>
@@ -265,10 +375,14 @@
         {#if updateState === "downloading"}
           🔄 อัปเดต {updatePercent}%
         {:else if updateState === "checking"}
-          🔄 เช็กอัปเดต...
+          🔄 เช็ก...
         {:else}
           ✨ อัปเดต
         {/if}
+      </button>
+
+      <button class="icon-btn" onclick={toggleSound} title={soundEnabled ? "ปิดเสียงแจ้งเตือน" : "เปิดเสียงแจ้งเตือน"}>
+        {soundEnabled ? "🔔" : "🔇"}
       </button>
 
       <button class="icon-btn" onclick={toggleTheme} title="สลับธีมมืด/สว่าง">
@@ -280,20 +394,27 @@
   <section class="hero">
     <button class="smash-btn" onclick={pasteAndAnalyze} disabled={isAnalyzing}>
       {#if isAnalyzing}
-        <span class="spinner"></span> กำลังวิเคราะห์ความละเอียดคลิป...
+        <span class="spinner"></span> กำลังวิเคราะห์ความละเอียด & FPS...
       {:else}
         <span class="plus">＋</span> วางลิงก์ & โหลดดิวะ!
       {/if}
     </button>
-    <p class="hint">แค่ก๊อป URL จาก YouTube แล้วกดปุ่มนี้ได้เลย — รองรับโหลดพร้อมกันหลายคลิป</p>
+    <p class="hint">แค่ก๊อป URL จาก YouTube แล้วกดปุ่มนี้ได้เลย — รองรับ 4K 60fps และโหลดพร้อมกันหลายคลิป</p>
   </section>
+
+  <div class="queue-header">
+    <span>รายการดาวน์โหลด ({jobs.length})</span>
+    {#if jobs.some((j) => j.status === "done" || j.status === "error")}
+      <button class="clear-btn" onclick={clearHistory}>🗑️ เคลียร์ประวัติ</button>
+    {/if}
+  </div>
 
   <main class="queue">
     {#if jobs.length === 0}
       <div class="empty"><p>ยังไม่มีรายการดาวน์โหลด</p></div>
     {:else}
       {#each jobs as job (job.id)}
-        <div class="job-card">
+        <div class="job-card glass">
           <img src={job.thumbnail} alt="" class="thumb" />
           <div class="job-info">
             <div class="job-title">{job.title}</div>
@@ -314,7 +435,16 @@
               <div class="bar-fill" class:done={job.status === "done"} style="width: {job.percent}%"></div>
             </div>
           </div>
-          <div class="pct">{Math.round(job.percent)}%</div>
+
+          <div class="job-right">
+            {#if job.status === "done"}
+              <button class="open-btn" onclick={() => openJobFolder(job.outputDir)} title="เปิดโฟลเดอร์เก็บไฟล์">
+                📂 เปิดโฟลเดอร์
+              </button>
+            {:else}
+              <div class="pct">{Math.round(job.percent)}%</div>
+            {/if}
+          </div>
         </div>
       {/each}
     {/if}
@@ -322,7 +452,7 @@
 
   {#if videoInfo}
     <div class="modal-backdrop" role="dialog">
-      <div class="modal">
+      <div class="modal glass">
         <div class="modal-head">
           <img src={videoInfo.thumbnail} alt="" class="modal-thumb" />
           <div>
@@ -342,12 +472,35 @@
           </div>
         </div>
 
-        {#if selectedFormat !== "mp3"}
+        {#if selectedFormat === "mp3"}
           <div class="field">
-            <label for="qual">ความละเอียดที่มีให้โหลด (ตามจริงของคลิป)</label>
+            <label for="aq">คุณภาพเสียง MP3 (Audio Quality)</label>
+            <div class="qual-grid" id="aq">
+              {#each audioQualities as aq}
+                <button
+                  class="qual-btn"
+                  class:active={selectedAudioQuality === aq.value}
+                  onclick={() => (selectedAudioQuality = aq.value)}
+                >
+                  <strong>{aq.label}</strong>
+                  <span>{aq.sub} • {formatBytes(estimateMp3Bytes(aq.kbps))}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        {:else}
+          <div class="field">
+            <label for="qual">ความละเอียด & FPS (ตามจริงของคลิป)</label>
             <div class="qual-grid" id="qual">
               {#each videoInfo.qualities as q}
-                <button class="qual-btn" class:active={selectedHeight === q.height} onclick={() => (selectedHeight = q.height)}>
+                <button
+                  class="qual-btn"
+                  class:active={selectedHeight === q.height && selectedFps === q.fps}
+                  onclick={() => {
+                    selectedHeight = q.height;
+                    selectedFps = q.fps;
+                  }}
+                >
                   <strong>{q.label}</strong>
                   <span>{formatBytes(q.est_size_bytes)}</span>
                 </button>
@@ -355,6 +508,14 @@
             </div>
           </div>
         {/if}
+
+        <div class="field">
+          <label for="dir-row">ที่เก็บไฟล์</label>
+          <div class="dir-row" id="dir-row">
+            <span class="dir-path" title={outputDir}>{outputDir || "ยังไม่ได้เลือกโฟลเดอร์"}</span>
+            <button class="dir-pick-btn" onclick={pickFolder}>📁 เปลี่ยนโฟลเดอร์</button>
+          </div>
+        </div>
 
         <div class="modal-footer">
           <div class="size-preview">ขนาดไฟล์โดยประมาณ: <strong>{currentEstSize}</strong></div>
@@ -368,7 +529,7 @@
   {/if}
 
   {#if errorToast}
-    <div class="toast" onclick={() => (errorToast = "")} role="button" tabindex="0">
+    <div class="toast glass" onclick={() => (errorToast = "")} role="button" tabindex="0">
       <div class="toast-text">{errorToast}</div>
       <span class="toast-close">✕</span>
     </div>
@@ -384,82 +545,111 @@
     overflow: hidden;
   }
   .app {
-    --bg: rgba(20, 20, 24, 0.78);
-    --card: rgba(38, 38, 44, 0.72);
-    --border: rgba(255, 255, 255, 0.1);
+    --bg: rgba(16, 16, 22, 0.56);
+    --card: rgba(34, 34, 44, 0.52);
+    --modal-bg: rgba(28, 28, 36, 0.78);
+    --border: rgba(255, 255, 255, 0.16);
+    --highlight: rgba(255, 255, 255, 0.14);
     --text: #f5f5f7;
-    --sub: #a1a1aa;
+    --sub: #b4b4be;
     --accent: #ff2d55;
     height: 100vh;
     display: flex;
     flex-direction: column;
-    background: var(--bg);
+    background: radial-gradient(circle at top left, rgba(255, 45, 85, 0.14), transparent 45%), var(--bg);
     color: var(--text);
-    padding: 18px 22px;
+    padding: 16px 20px;
     box-sizing: border-box;
     transition: background 0.25s ease, color 0.25s ease;
   }
   .app[data-theme="light"] {
-    --bg: rgba(245, 245, 247, 0.85);
-    --card: rgba(255, 255, 255, 0.82);
-    --border: rgba(0, 0, 0, 0.08);
+    --bg: rgba(242, 244, 250, 0.62);
+    --card: rgba(255, 255, 255, 0.62);
+    --modal-bg: rgba(255, 255, 255, 0.84);
+    --border: rgba(255, 255, 255, 0.75);
+    --highlight: rgba(255, 255, 255, 0.9);
     --text: #1d1d1f;
-    --sub: #6e6e73;
+    --sub: #5c5c66;
   }
-  .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
+  .glass {
+    background: var(--card);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18), inset 0 1px 0 var(--highlight);
+  }
+  .topbar {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 10px 14px; border-radius: 18px; margin-bottom: 16px;
+  }
   .brand { display: flex; align-items: center; gap: 10px; }
   .logo-badge {
-    width: 38px; height: 38px; border-radius: 11px;
+    width: 36px; height: 36px; border-radius: 11px;
     background: linear-gradient(135deg, #ff2d55, #ff5e3a);
-    color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 18px;
-    box-shadow: 0 4px 14px rgba(255, 45, 85, 0.35);
+    color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 17px;
+    box-shadow: 0 4px 14px rgba(255, 45, 85, 0.4);
   }
-  h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.3px; }
+  h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.3px; }
   .subtitle { font-size: 11px; color: var(--sub); }
-  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .pill-btn, .pill-select, .icon-btn {
-    background: var(--card); color: var(--text); border: 1px solid var(--border);
-    border-radius: 999px; padding: 7px 13px; font-size: 12px; cursor: pointer;
-    transition: transform 0.15s ease;
+    background: rgba(255, 255, 255, 0.08); color: var(--text); border: 1px solid var(--border);
+    border-radius: 999px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+    transition: transform 0.15s ease, background 0.15s ease;
   }
+  .app[data-theme="light"] .pill-btn,
+  .app[data-theme="light"] .pill-select,
+  .app[data-theme="light"] .icon-btn { background: rgba(255, 255, 255, 0.65); border-color: rgba(0, 0, 0, 0.08); }
   .pill-select option { background: #1c1c1e; color: #fff; }
-  .pill-btn:hover, .icon-btn:hover { transform: translateY(-1px); }
-  .hero { display: flex; flex-direction: column; align-items: center; margin-bottom: 18px; }
+  .pill-btn:hover, .icon-btn:hover { transform: translateY(-1px); background: rgba(255, 255, 255, 0.16); }
+  .hero { display: flex; flex-direction: column; align-items: center; margin-bottom: 14px; }
   .smash-btn {
     background: linear-gradient(135deg, var(--accent), #ff5e3a);
-    color: #fff; border: none; border-radius: 18px; padding: 15px 34px;
+    color: #fff; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 18px; padding: 14px 34px;
     font-size: 16px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 10px;
-    box-shadow: 0 10px 26px rgba(255, 45, 85, 0.35);
+    box-shadow: 0 10px 28px rgba(255, 45, 85, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.35);
     transition: transform 0.12s cubic-bezier(0.34, 1.56, 0.64, 1);
   }
   .smash-btn:hover { transform: scale(1.03); }
   .smash-btn:active { transform: scale(0.95); }
   .smash-btn:disabled { opacity: 0.7; cursor: wait; }
   .hint { margin: 8px 0 0; font-size: 12px; color: var(--sub); }
+  .queue-header {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 12px; font-weight: 600; color: var(--sub); margin: 0 4px 8px;
+  }
+  .clear-btn {
+    background: rgba(255, 69, 58, 0.14); color: #ff453a; border: 1px solid rgba(255, 69, 58, 0.28);
+    border-radius: 999px; padding: 4px 11px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .clear-btn:hover { background: rgba(255, 69, 58, 0.24); }
   .queue { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
   .empty { margin: auto; color: var(--sub); font-size: 14px; }
-  .job-card {
-    display: flex; align-items: center; gap: 14px; background: var(--card);
-    border: 1px solid var(--border); border-radius: 16px; padding: 12px;
-  }
+  .job-card { display: flex; align-items: center; gap: 14px; border-radius: 16px; padding: 12px; }
   .thumb { width: 96px; height: 54px; object-fit: cover; border-radius: 10px; background: #000; }
   .job-info { flex: 1; min-width: 0; }
   .job-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 5px; }
-  .job-meta { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--sub); margin-bottom: 8px; }
-  .tag { background: rgba(255, 45, 85, 0.16); color: var(--accent); padding: 2px 7px; border-radius: 6px; font-weight: 600; }
+  .job-meta { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--sub); margin-bottom: 8px; flex-wrap: wrap; }
+  .tag { background: rgba(255, 45, 85, 0.18); color: var(--accent); padding: 2px 7px; border-radius: 6px; font-weight: 600; }
   .ok { color: #30d158; font-weight: 600; }
   .err { color: #ff453a; font-weight: 600; }
-  .bar-bg { height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; }
+  .bar-bg { height: 6px; background: rgba(128, 128, 140, 0.22); border-radius: 999px; overflow: hidden; }
   .bar-fill { height: 100%; background: linear-gradient(90deg, #ff2d55, #ff9f0a); border-radius: 999px; transition: width 0.16s linear; }
   .bar-fill.done { background: #30d158; }
+  .job-right { display: flex; align-items: center; }
   .pct { font-size: 14px; font-weight: 700; width: 46px; text-align: right; }
+  .open-btn {
+    background: rgba(48, 209, 88, 0.16); color: #30d158; border: 1px solid rgba(48, 209, 88, 0.35);
+    border-radius: 10px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  .open-btn:hover { background: rgba(48, 209, 88, 0.28); }
   .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
-    backdrop-filter: blur(12px); display: grid; place-items: center; z-index: 50;
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(16px); display: grid; place-items: center; z-index: 50;
   }
   .modal {
-    width: min(560px, 92vw); background: var(--card); border: 1px solid var(--border);
-    border-radius: 22px; padding: 20px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    width: min(580px, 92vw); background: var(--modal-bg);
+    border-radius: 24px; padding: 20px; box-shadow: 0 28px 70px rgba(0, 0, 0, 0.5);
   }
   .modal-head { display: flex; gap: 14px; align-items: center; margin-bottom: 16px; }
   .modal-thumb { width: 112px; height: 63px; border-radius: 12px; object-fit: cover; }
@@ -467,16 +657,30 @@
   .modal-sub { margin: 0; font-size: 12px; color: var(--sub); }
   .field { margin-bottom: 14px; }
   .field label { display: block; font-size: 12px; color: var(--sub); margin-bottom: 6px; }
-  .seg-group { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; background: var(--border); padding: 4px; border-radius: 12px; }
+  .seg-group {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    background: rgba(128, 128, 140, 0.18); padding: 4px; border-radius: 12px;
+  }
   .seg-btn { border: none; background: transparent; color: var(--text); padding: 8px; border-radius: 9px; font-weight: 600; font-size: 12px; cursor: pointer; }
-  .seg-btn.active { background: var(--accent); color: #fff; }
-  .qual-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(125px, 1fr)); gap: 8px; max-height: 180px; overflow-y: auto; }
+  .seg-btn.active { background: var(--accent); color: #fff; box-shadow: 0 2px 10px rgba(255, 45, 85, 0.35); }
+  .qual-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; max-height: 175px; overflow-y: auto; }
   .qual-btn {
     display: flex; flex-direction: column; align-items: flex-start; padding: 10px 12px;
-    border-radius: 12px; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer; font-size: 12px;
+    border-radius: 12px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.04);
+    color: var(--text); cursor: pointer; font-size: 12px;
   }
   .qual-btn span { color: var(--sub); font-size: 11px; margin-top: 2px; }
-  .qual-btn.active { border-color: var(--accent); background: rgba(255, 45, 85, 0.14); }
+  .qual-btn.active { border-color: var(--accent); background: rgba(255, 45, 85, 0.18); }
+  .dir-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: rgba(128, 128, 140, 0.14); border: 1px solid var(--border);
+    border-radius: 12px; padding: 8px 12px;
+  }
+  .dir-path { font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dir-pick-btn {
+    background: rgba(255, 255, 255, 0.12); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 12px; border-radius: 9px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
   .modal-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 18px; }
   .size-preview { font-size: 13px; color: var(--sub); }
   .modal-btns { display: flex; gap: 8px; }
@@ -484,10 +688,9 @@
   .confirm-btn { background: var(--accent); border: none; color: #fff; padding: 9px 20px; border-radius: 12px; font-weight: 700; cursor: pointer; }
   .toast {
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-    background: #1c1c1e; color: #fff; padding: 12px 18px; border-radius: 16px;
-    font-size: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); z-index: 100;
-    max-width: 82vw; max-height: 140px; overflow-y: auto; display: flex; gap: 12px; align-items: flex-start; cursor: pointer;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: var(--text); padding: 12px 18px; border-radius: 16px;
+    font-size: 12px; z-index: 100; max-width: 82vw; max-height: 140px;
+    overflow-y: auto; display: flex; gap: 12px; align-items: flex-start; cursor: pointer;
   }
   .toast-text { flex: 1; line-height: 1.4; user-select: text; }
   .toast-close { opacity: 0.6; font-weight: 700; }
