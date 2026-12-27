@@ -40,7 +40,7 @@ jobs:
           }
           npx tauri icon app-icon.png
 
-      - name: Download Sidecars (yt-dlp & ffmpeg)
+      - name: Download Sidecars (yt-dlp, ffmpeg & deno)
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force -Path "src-tauri/binaries"
@@ -50,6 +50,10 @@ jobs:
           $ff = Get-ChildItem -Path "ffmpeg_tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           Copy-Item $ff.FullName "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
           Remove-Item "ffmpeg.zip", "ffmpeg_tmp" -Recurse -Force
+          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile "deno.zip"
+          Expand-Archive -Path "deno.zip" -DestinationPath "deno_tmp" -Force
+          Copy-Item "deno_tmp/deno.exe" "src-tauri/binaries/deno-x86_64-pc-windows-msvc.exe"
+          Remove-Item "deno.zip", "deno_tmp" -Recurse -Force
 
       - name: Build & Upload Release
         uses: tauri-apps/tauri-action@v0
@@ -60,6 +64,6 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "LoadDiWah v__VERSION__"
-          releaseBody: "ดาวน์โหลดไฟล์ .exe ด้านล่างแล้วกดเปิดใช้งานได้เลยครับ (รองรับ Auto-Update แล้ว)"
+          releaseBody: "อัปเดต LoadDiWah v__VERSION__ (รองรับ 4K/2K/1080p ครบทุกความละเอียด)"
           releaseDraft: false
           prerelease: false
