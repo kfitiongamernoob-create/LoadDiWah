@@ -1,0 +1,313 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_shell::process::CommandEvent;
+use tauri_plugin_shell::ShellExt;
+
+#[derive(Serialize, Clone)]
+pub struct QualityOption {
+    height: u64,
+    label: String,
+    est_size_bytes: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct VideoInfo {
+    title: String,
+    uploader: String,
+    thumbnail: String,
+    duration_str: String,
+    qualities: Vec<QualityOption>,
+    audio_size_bytes: u64,
+}
+
+#[derive(Deserialize)]
+pub struct DownloadRequest {
+    id: String,
+    url: String,
+    height: u64,
+    quality_label: String,
+    format: String,
+    output_dir: String,
+    speed_limit: String,
+}
+
+#[derive(Serialize, Clone)]
+struct ProgressPayload {
+    id: String,
+    percent: f64,
+    speed: String,
+    eta: String,
+    status: String,
+    message: String,
+}
+
+fn quality_label(height: u64) -> String {
+    match height {
+        h if h >= 4320 => format!("8K ({}p)", h),
+        h if h >= 2160 => format!("4K ({}p)", h),
+        h if h >= 1440 => format!("2K ({}p)", h),
+        h if h >= 1080 => format!("Full HD ({}p)", h),
+        h if h >= 720 => format!("HD ({}p)", h),
+        h => format!("{}p", h),
+    }
+}
+
+#[tauri::command]
+async fn fetch_video_info(app: AppHandle, url: String) -> Result<VideoInfo, String> {
+    let output = app
+        .shell()
+        .sidecar("yt-dlp")
+        .map_err(|e| format!("ไม่พบเอนจิน yt-dlp: {}", e))?
+        .args(["-J", "--no-playlist", &url])
+        .output()
+        .await
+        .map_err(|e| format!("ดึงข้อมูลคลิปไม่สำเร็จ: {}", e))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ลิงก์ไม่ถูกต้องหรือดึงข้อมูลไม่ได้: {}", err));
+    }
+
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("แปลงข้อมูลคลิปไม่ได้: {}", e))?;
+
+    let title = json["title"].as_str().unwrap_or("Untitled Video").to_string();
+    let uploader = json["uploader"].as_str().unwrap_or("YouTube").to_string();
+    let thumbnail = json["thumbnail"].as_str().unwrap_or("").to_string();
+    let duration_sec = json["duration"].as_f64().unwrap_or(0.0);
+    let duration_str = json["duration_string"]
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            let mins = (duration_sec as u64) / 60;
+            let secs = (duration_sec as u64) % 60;
+            format!("{}:{:02}", mins, secs)
+        });
+
+    let formats = json["formats"].as_array().cloned().unwrap_or_default();
+
+    let mut best_audio_size: u64 = 0;
+    for f in &formats {
+        let vcodec = f["vcodec"].as_str().unwrap_or("none");
+        let acodec = f["acodec"].as_str().unwrap_or("none");
+        if vcodec == "none" && acodec != "none" {
+            let sz = f["filesize"]
+                .as_u64()
+                .or_else(|| f["filesize_approx"].as_u64())
+                .unwrap_or_else(|| {
+                    let abr = f["abr"].as_f64().unwrap_or(128.0);
+                    ((abr * 1000.0 / 8.0) * duration_sec) as u64
+                });
+            if sz > best_audio_size {
+                best_audio_size = sz;
+            }
+        }
+    }
+
+    let mut heights: BTreeMap<u64, u64> = BTreeMap::new();
+    for f in &formats {
+        let vcodec = f["vcodec"].as_str().unwrap_or("none");
+        if vcodec == "none" {
+            continue;
+        }
+        if let Some(h) = f["height"].as_u64() {
+            if h < 240 {
+                continue;
+            }
+            let v_size = f["filesize"]
+                .as_u64()
+                .or_else(|| f["filesize_approx"].as_u64())
+                .unwrap_or_else(|| {
+                    let vbr = f["vbr"]
+                        .as_f64()
+                        .or_else(|| f["tbr"].as_f64())
+                        .unwrap_or(1500.0);
+                    ((vbr * 1000.0 / 8.0) * duration_sec) as u64
+                });
+            let total = v_size + best_audio_size;
+            heights
+                .entry(h)
+                .and_modify(|e| {
+                    if total > *e {
+                        *e = total;
+                    }
+                })
+                .or_insert(total);
+        }
+    }
+
+    let mut qualities: Vec<QualityOption> = heights
+        .into_iter()
+        .rev()
+        .map(|(h, sz)| QualityOption {
+            height: h,
+            label: quality_label(h),
+            est_size_bytes: sz,
+        })
+        .collect();
+
+    if qualities.is_empty() {
+        qualities.push(QualityOption {
+            height: 1080,
+            label: "Best Available".to_string(),
+            est_size_bytes: 0,
+        });
+    }
+
+    Ok(VideoInfo {
+        title,
+        uploader,
+        thumbnail,
+        duration_str,
+        qualities,
+        audio_size_bytes: best_audio_size,
+    })
+}
+
+#[tauri::command]
+async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+        .unwrap_or_default();
+
+    let mut args: Vec<String> = vec![
+        "--newline".into(),
+        "--no-playlist".into(),
+        "--progress-template".into(),
+        "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
+    ];
+
+    if !exe_dir.is_empty() {
+        args.push("--ffmpeg-location".into());
+        args.push(exe_dir);
+    }
+
+    let clean_label = req.quality_label.replace(' ', "_");
+    let out_tmpl = format!("{}/%(title)s [{}].%(ext)s", req.output_dir, clean_label);
+    args.push("-o".into());
+    args.push(out_tmpl);
+
+    if req.format == "mp3" {
+        args.extend([
+            "-x".into(),
+            "--audio-format".into(),
+            "mp3".into(),
+            "--audio-quality".into(),
+            "0".into(),
+        ]);
+    } else {
+        let fmt_selector = format!(
+            "bestvideo[height<={}]+bestaudio/best[height<={}]",
+            req.height, req.height
+        );
+        args.extend([
+            "-f".into(),
+            fmt_selector,
+            "--merge-output-format".into(),
+            req.format.clone(),
+        ]);
+    }
+
+    if !req.speed_limit.trim().is_empty() {
+        args.push("--limit-rate".into());
+        args.push(req.speed_limit.trim().to_string());
+    }
+
+    args.push(req.url.clone());
+
+    let (mut rx, _child) = app
+        .shell()
+        .sidecar("yt-dlp")
+        .map_err(|e| format!("เปิด yt-dlp ไม่ได้: {}", e))?
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("เริ่มดาวน์โหลดไม่ได้: {}", e))?;
+
+    let app_handle = app.clone();
+    let job_id = req.id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stdout(line_bytes) => {
+                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                    if line.contains('|') {
+                        let parts: Vec<&str> = line.split('|').collect();
+                        if parts.len() >= 3 {
+                            let pct_str = parts[0].trim().trim_end_matches('%');
+                            let percent = pct_str.parse::<f64>().unwrap_or(0.0);
+                            if last_emit.elapsed() >= Duration::from_millis(160) || percent >= 100.0
+                            {
+                                last_emit = Instant::now();
+                                let _ = app_handle.emit(
+                                    "download-progress",
+                                    ProgressPayload {
+                                        id: job_id.clone(),
+                                        percent,
+                                        speed: parts.trim().to_string(),
+                                        eta: parts[2].trim().to_string(),
+                                        status: if percent >= 100.0 {
+                                            "merging".into()
+                                        } else {
+                                            "downloading".into()
+                                        },
+                                        message: String::new(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                CommandEvent::Terminated(payload) => {
+                    let ok = payload.code == Some(0);
+                    let _ = app_handle.emit(
+                        "download-progress",
+                        ProgressPayload {
+                            id: job_id.clone(),
+                            percent: if ok { 100.0 } else { 0.0 },
+                            speed: String::new(),
+                            eta: String::new(),
+                            status: if ok { "done".into() } else { "error".into() },
+                            message: if ok {
+                                "เสร็จสมบูรณ์".into()
+                            } else {
+                                "ดาวน์โหลดไม่สำเร็จ".into()
+                            },
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .setup(|app| {
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window_vibrancy::apply_mica(&window, None);
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![fetch_video_info, start_download])
+        .run(tauri::generate_context!())
+        .expect("error while running LoadDiWah");
+}
