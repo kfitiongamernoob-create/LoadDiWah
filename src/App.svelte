@@ -36,6 +36,7 @@
     rawFormat: string;
     audioQuality: string;
     outputDir: string;
+    filePath?: string;
     percent: number;
     speed: string;
     eta: string;
@@ -161,10 +162,13 @@
     }
   }
 
-  async function openJobFolder(dir: string) {
-    if (!dir) return;
+  async function openJobFolder(job: DownloadJob) {
+    if (!job.outputDir && !job.filePath) return;
     try {
-      await invoke("open_folder", { path: dir });
+      await invoke("open_folder", {
+        path: job.outputDir ?? "",
+        filePath: job.filePath ?? "",
+      });
     } catch (e: any) {
       showError(String(e));
     }
@@ -281,6 +285,7 @@
         rawFormat: fmtToLoad,
         audioQuality: audioQToLoad,
         outputDir: targetDir,
+        filePath: "",
         percent: 0,
         speed: "กำลังเริ่ม...",
         eta: "--:--",
@@ -379,6 +384,7 @@
           eta: p.eta || j.eta,
           status: p.status,
           message: p.message,
+          filePath: p.file_path || j.filePath,
         };
       });
       if (finishedNow) {
@@ -511,8 +517,8 @@
               <button class="ctrl-btn resume" onclick={() => resumeJob(job)} title="โหลดต่อจากเดิม">▶ โหลดต่อ</button>
               <button class="ctrl-btn cancel" onclick={() => cancelJob(job)} title="ยกเลิก">✕</button>
             {:else if job.status === "done"}
-              <button class="open-btn" onclick={() => openJobFolder(job.outputDir)} title="เปิดโฟลเดอร์เก็บไฟล์">
-                📂 เปิดโฟลเดอร์
+              <button class="open-btn" onclick={() => openJobFolder(job)} title="เปิดโฟลเดอร์และเลือกไฟล์คลิปนี้">
+                📂 เปิดหาไฟล์
               </button>
             {:else}
               <button class="ctrl-btn resume" onclick={() => resumeJob(job)} title="ลองโหลดใหม่">↻ ลองใหม่</button>
