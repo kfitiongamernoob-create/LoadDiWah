@@ -240,7 +240,12 @@ async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), Stri
                     if line.contains('|') {
                         let parts: Vec<&str> = line.split('|').collect();
                         if parts.len() >= 3 {
-                            let pct_str = parts[0].trim().trim_end_matches('%');
+                            let pct_str = parts
+                                .first()
+                                .copied()
+                                .unwrap_or("0")
+                                .trim()
+                                .trim_end_matches('%');
                             let percent = pct_str.parse::<f64>().unwrap_or(0.0);
                             if last_emit.elapsed() >= Duration::from_millis(160) || percent >= 100.0
                             {
@@ -250,8 +255,18 @@ async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), Stri
                                     ProgressPayload {
                                         id: job_id.clone(),
                                         percent,
-                                        speed: parts.trim().to_string(),
-                                        eta: parts[2].trim().to_string(),
+                                        speed: parts
+                                            .get(1)
+                                            .copied()
+                                            .unwrap_or("")
+                                            .trim()
+                                            .to_string(),
+                                        eta: parts
+                                            .get(2)
+                                            .copied()
+                                            .unwrap_or("")
+                                            .trim()
+                                            .to_string(),
                                         status: if percent >= 100.0 {
                                             "merging".into()
                                         } else {
