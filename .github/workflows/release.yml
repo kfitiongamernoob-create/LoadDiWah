@@ -29,18 +29,43 @@ jobs:
       - name: Prepare App Icon
         shell: powershell
         run: |
-          if (-not (Test-Path "app-icon.png")) {
-            Add-Type -AssemblyName System.Drawing
+          $customIcon = $null
+          if (Test-Path "app-icon.png") {
+            $customIcon = Get-Item "app-icon.png"
+          } else {
+            $customIcon = Get-ChildItem -Path "." -Filter "*.png" -File | Select-Object -First 1
+          }
+
+          Add-Type -AssemblyName System.Drawing
+          $finalPath = Join-Path (Get-Location) "app-icon-final.png"
+
+          if ($null -ne $customIcon) {
+            Write-Host "Using custom logo: $($customIcon.Name)"
+            $src = [System.Drawing.Image]::FromFile($customIcon.FullName)
+            $size = [Math]::Min($src.Width, $src.Height)
+            $srcX = [int](($src.Width - $size) / 2)
+            $srcY = [int](($src.Height - $size) / 2)
+            $dst = New-Object System.Drawing.Bitmap(1024, 1024, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $g = [System.Drawing.Graphics]::FromImage($dst)
+            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.DrawImage($src, (New-Object System.Drawing.Rectangle(0, 0, 1024, 1024)), (New-Object System.Drawing.Rectangle($srcX, $srcY, $size, $size)), [System.Drawing.GraphicsUnit]::Pixel)
+            $g.Dispose()
+            $src.Dispose()
+            $dst.Save($finalPath, [System.Drawing.Imaging.ImageFormat]::Png)
+            $dst.Dispose()
+          } else {
+            Write-Host "No PNG found in repo root! Creating fallback red icon."
             $bmp = New-Object System.Drawing.Bitmap(512, 512)
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.Clear([System.Drawing.Color]::FromArgb(255, 255, 45, 85))
-            $bmp.Save("app-icon.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Save($finalPath, [System.Drawing.Imaging.ImageFormat]::Png)
             $g.Dispose()
             $bmp.Dispose()
           }
-          New-Item -ItemType Directory -Force -Path "public"
-          Copy-Item "app-icon.png" "public/app-icon.png" -Force
-          npx tauri icon app-icon.png
+
+          New-Item -ItemType Directory -Force -Path "public" | Out-Null
+          Copy-Item $finalPath "public/app-icon.png" -Force
+          npx tauri icon app-icon-final.png
 
       - name: Download Sidecars (yt-dlp, ffmpeg & deno)
         shell: powershell
@@ -66,6 +91,6 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "LoadDiWah v__VERSION__"
-          releaseBody: "อัปเดต LoadDiWah v__VERSION__ (ตีกรอบไฮไลต์ไฟล์ + โลโก้ใหม่ในแอป)"
+          releaseBody: "อัปเดต LoadDiWah v__VERSION__ (แก้ไขระบบแสดงโลโก้โปรแกรม)"
           releaseDraft: false
           prerelease: false
