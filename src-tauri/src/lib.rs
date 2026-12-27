@@ -1,10 +1,21 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_shell::process::CommandEvent;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
+
+struct ActiveJob {
+    child: Option<CommandChild>,
+    action: Option<String>, // "paused" | "cancelled"
+}
+
+#[derive(Default)]
+struct DownloadManager {
+    jobs: Mutex<HashMap<String, ActiveJob>>,
+}
 
 #[derive(Serialize, Clone)]
 pub struct QualityOption {
@@ -95,6 +106,30 @@ fn open_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn pause_download(state: State<'_, DownloadManager>, id: String) -> Result<(), String> {
+    let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
+    if let Some(job) = map.get_mut(&id) {
+        job.action = Some("paused".into());
+        if let Some(child) = job.child.take() {
+            let _ = child.kill();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_download(state: State<'_, DownloadManager>, id: String) -> Result<(), String> {
+    let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
+    if let Some(job) = map.get_mut(&id) {
+        job.action = Some("cancelled".into());
+        if let Some(child) = job.child.take() {
+            let _ = child.kill();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn fetch_video_info(
     app: AppHandle,
     url: String,
@@ -165,7 +200,6 @@ async fn fetch_video_info(
         }
     }
 
-    // แยกตามทั้ง (ความละเอียด, FPS) ที่มีจริงในคลิป
     let mut combos: BTreeMap<(u64, u64), u64> = BTreeMap::new();
     for f in &formats {
         let vcodec = f["vcodec"].as_str().unwrap_or("none");
@@ -231,12 +265,17 @@ async fn fetch_video_info(
 }
 
 #[tauri::command]
-async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), String> {
+async fn start_download(
+    app: AppHandle,
+    state: State<'_, DownloadManager>,
+    req: DownloadRequest,
+) -> Result<(), String> {
     let exe_dir = get_exe_dir();
 
     let mut args: Vec<String> = vec![
         "--newline".into(),
         "--no-playlist".into(),
+        "--continue".into(),
         "--progress-template".into(),
         "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
     ];
@@ -292,13 +331,24 @@ async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), Stri
 
     args.push(req.url.clone());
 
-    let (mut rx, _child) = app
+    let (mut rx, child) = app
         .shell()
         .sidecar("yt-dlp")
         .map_err(|e| format!("เปิด yt-dlp ไม่ได้: {}", e))?
         .args(args)
         .spawn()
         .map_err(|e| format!("เริ่มดาวน์โหลดไม่ได้: {}", e))?;
+
+    {
+        let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
+        map.insert(
+            req.id.clone(),
+            ActiveJob {
+                child: Some(child),
+                action: None,
+            },
+        );
+    }
 
     let app_handle = app.clone();
     let job_id = req.id.clone();
@@ -353,22 +403,60 @@ async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), Stri
                     }
                 }
                 CommandEvent::Terminated(payload) => {
-                    let ok = payload.code == Some(0);
-                    let _ = app_handle.emit(
-                        "download-progress",
-                        ProgressPayload {
-                            id: job_id.clone(),
-                            percent: if ok { 100.0 } else { 0.0 },
-                            speed: String::new(),
-                            eta: String::new(),
-                            status: if ok { "done".into() } else { "error".into() },
-                            message: if ok {
-                                "เสร็จสมบูรณ์".into()
-                            } else {
-                                "ดาวน์โหลดไม่สำเร็จ".into()
-                            },
-                        },
-                    );
+                    let action = {
+                        let mgr = app_handle.state::<DownloadManager>();
+                        let mut map = mgr.jobs.lock().ok();
+                        map.as_mut()
+                            .and_then(|m| m.remove(&job_id))
+                            .and_then(|j| j.action)
+                    };
+
+                    match action.as_deref() {
+                        Some("paused") => {
+                            let _ = app_handle.emit(
+                                "download-progress",
+                                ProgressPayload {
+                                    id: job_id.clone(),
+                                    percent: -1.0,
+                                    speed: String::new(),
+                                    eta: String::new(),
+                                    status: "paused".into(),
+                                    message: "หยุดชั่วคราว".into(),
+                                },
+                            );
+                        }
+                        Some("cancelled") => {
+                            let _ = app_handle.emit(
+                                "download-progress",
+                                ProgressPayload {
+                                    id: job_id.clone(),
+                                    percent: 0.0,
+                                    speed: String::new(),
+                                    eta: String::new(),
+                                    status: "cancelled".into(),
+                                    message: "ยกเลิกแล้ว".into(),
+                                },
+                            );
+                        }
+                        _ => {
+                            let ok = payload.code == Some(0);
+                            let _ = app_handle.emit(
+                                "download-progress",
+                                ProgressPayload {
+                                    id: job_id.clone(),
+                                    percent: if ok { 100.0 } else { 0.0 },
+                                    speed: String::new(),
+                                    eta: String::new(),
+                                    status: if ok { "done".into() } else { "error".into() },
+                                    message: if ok {
+                                        "เสร็จสมบูรณ์".into()
+                                    } else {
+                                        "ดาวน์โหลดไม่สำเร็จ".into()
+                                    },
+                                },
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -381,6 +469,7 @@ async fn start_download(app: AppHandle, req: DownloadRequest) -> Result<(), Stri
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(DownloadManager::default())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -398,6 +487,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             fetch_video_info,
             start_download,
+            pause_download,
+            cancel_download,
             open_folder
         ])
         .run(tauri::generate_context!())
