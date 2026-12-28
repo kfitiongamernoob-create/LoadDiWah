@@ -400,19 +400,24 @@ fn parse_and_emit(
     if let Some(rest) = trimmed.strip_prefix("PROG|") {
         let parts: Vec<&str> = rest.split('|').collect();
         if parts.len() >= 6 {
-            let pct_str = parts[0].trim().trim_end_matches('%');
+            let pct_str = parts
+                .first()
+                .copied()
+                .unwrap_or("0")
+                .trim()
+                .trim_end_matches('%');
             let percent = pct_str.parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
-            let downloaded = clean_na(parts);
+            let downloaded = clean_na(parts.get(1).copied().unwrap_or(""));
             let total = {
-                let t1 = clean_na(parts);
+                let t1 = clean_na(parts.get(2).copied().unwrap_or(""));
                 if !t1.is_empty() {
                     t1
                 } else {
-                    clean_na(parts[3])
+                    clean_na(parts.get(3).copied().unwrap_or(""))
                 }
             };
-            let speed = clean_na(parts[4]);
-            let eta = clean_na(parts[5]);
+            let speed = clean_na(parts.get(4).copied().unwrap_or(""));
+            let eta = clean_na(parts.get(5).copied().unwrap_or(""));
 
             if last_emit.elapsed() >= Duration::from_millis(120) || percent >= 100.0 {
                 *last_emit = Instant::now();
@@ -471,7 +476,6 @@ async fn start_download(
         args.push(req.browser.trim().to_string());
     }
 
-    // ชื่อไฟล์ตามชื่อคลิปบน YouTube เป๊ะๆ ไม่มีแท็กความละเอียดต่อท้าย
     let out_tmpl = format!("{}/%(title)s.%(ext)s", req.output_dir);
     args.push("-o".into());
     args.push(out_tmpl);
@@ -561,7 +565,6 @@ async fn start_download(
                     };
 
                     if action.is_some() {
-                        // ส่งสถานะ paused / cancelled ไปแล้วตั้งแต่ตอนกดปุ่ม
                         continue;
                     }
 
