@@ -10,7 +10,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 struct ActiveJob {
+    pid: u32,
     child: Option<CommandChild>,
     action: Option<String>, // "paused" | "cancelled"
 }
@@ -57,6 +61,8 @@ pub struct DownloadRequest {
 struct ProgressPayload {
     id: String,
     percent: f64,
+    downloaded: String,
+    total: String,
     speed: String,
     eta: String,
     status: String,
@@ -95,6 +101,19 @@ fn get_exe_dir() -> String {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
         .unwrap_or_default()
+}
+
+fn force_kill_tree(pid: u32, child: Option<CommandChild>) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    if let Some(c) = child {
+        let _ = c.kill();
+    }
 }
 
 #[tauri::command]
@@ -147,26 +166,76 @@ fn open_folder(path: String, file_path: String, title: String) -> Result<(), Str
 }
 
 #[tauri::command]
-fn pause_download(state: State<'_, DownloadManager>, id: String) -> Result<(), String> {
-    let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
-    if let Some(job) = map.get_mut(&id) {
-        job.action = Some("paused".into());
-        if let Some(child) = job.child.take() {
-            let _ = child.kill();
+fn pause_download(
+    app: AppHandle,
+    state: State<'_, DownloadManager>,
+    id: String,
+) -> Result<(), String> {
+    let kill_info = {
+        let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
+        if let Some(job) = map.get_mut(&id) {
+            job.action = Some("paused".into());
+            Some((job.pid, job.child.take()))
+        } else {
+            None
         }
+    };
+
+    if let Some((pid, child)) = kill_info {
+        force_kill_tree(pid, child);
     }
+
+    let _ = app.emit(
+        "download-progress",
+        ProgressPayload {
+            id,
+            percent: -1.0,
+            downloaded: String::new(),
+            total: String::new(),
+            speed: String::new(),
+            eta: String::new(),
+            status: "paused".into(),
+            message: "หยุดชั่วคราว".into(),
+            file_path: String::new(),
+        },
+    );
     Ok(())
 }
 
 #[tauri::command]
-fn cancel_download(state: State<'_, DownloadManager>, id: String) -> Result<(), String> {
-    let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
-    if let Some(job) = map.get_mut(&id) {
-        job.action = Some("cancelled".into());
-        if let Some(child) = job.child.take() {
-            let _ = child.kill();
+fn cancel_download(
+    app: AppHandle,
+    state: State<'_, DownloadManager>,
+    id: String,
+) -> Result<(), String> {
+    let kill_info = {
+        let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
+        if let Some(job) = map.get_mut(&id) {
+            job.action = Some("cancelled".into());
+            Some((job.pid, job.child.take()))
+        } else {
+            None
         }
+    };
+
+    if let Some((pid, child)) = kill_info {
+        force_kill_tree(pid, child);
     }
+
+    let _ = app.emit(
+        "download-progress",
+        ProgressPayload {
+            id,
+            percent: 0.0,
+            downloaded: String::new(),
+            total: String::new(),
+            speed: String::new(),
+            eta: String::new(),
+            status: "cancelled".into(),
+            message: "ยกเลิกแล้ว".into(),
+            file_path: String::new(),
+        },
+    );
     Ok(())
 }
 
@@ -306,6 +375,70 @@ async fn fetch_video_info(
     })
 }
 
+fn clean_na(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() || t == "NA" || t == "N/A" || t == "Unknown" {
+        String::new()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_and_emit(
+    line: &str,
+    app_handle: &AppHandle,
+    job_id: &str,
+    last_emit: &mut Instant,
+    final_filepath: &mut String,
+) {
+    let trimmed = line.trim();
+    if let Some(fp) = trimmed.strip_prefix("FILEPATH:") {
+        *final_filepath = fp.trim().to_string();
+        return;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("PROG|") {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() >= 6 {
+            let pct_str = parts[0].trim().trim_end_matches('%');
+            let percent = pct_str.parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
+            let downloaded = clean_na(parts);
+            let total = {
+                let t1 = clean_na(parts);
+                if !t1.is_empty() {
+                    t1
+                } else {
+                    clean_na(parts[3])
+                }
+            };
+            let speed = clean_na(parts[4]);
+            let eta = clean_na(parts[5]);
+
+            if last_emit.elapsed() >= Duration::from_millis(120) || percent >= 100.0 {
+                *last_emit = Instant::now();
+                let _ = app_handle.emit(
+                    "download-progress",
+                    ProgressPayload {
+                        id: job_id.to_string(),
+                        percent,
+                        downloaded,
+                        total,
+                        speed,
+                        eta,
+                        status: if percent >= 100.0 {
+                            "merging".into()
+                        } else {
+                            "downloading".into()
+                        },
+                        message: String::new(),
+                        file_path: String::new(),
+                    },
+                );
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn start_download(
     app: AppHandle,
@@ -315,6 +448,7 @@ async fn start_download(
     let exe_dir = get_exe_dir();
 
     let mut args: Vec<String> = vec![
+        "--progress".into(),
         "--newline".into(),
         "--no-playlist".into(),
         "--continue".into(),
@@ -322,7 +456,7 @@ async fn start_download(
         "--print".into(),
         "after_move:FILEPATH:%(filepath)s".into(),
         "--progress-template".into(),
-        "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
+        "download:PROG|%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._total_bytes_estimate_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
     ];
 
     if !exe_dir.is_empty() {
@@ -337,8 +471,8 @@ async fn start_download(
         args.push(req.browser.trim().to_string());
     }
 
-    let clean_label = req.quality_label.replace(' ', "_");
-    let out_tmpl = format!("{}/%(title)s [{}].%(ext)s", req.output_dir, clean_label);
+    // ชื่อไฟล์ตามชื่อคลิปบน YouTube เป๊ะๆ ไม่มีแท็กความละเอียดต่อท้าย
+    let out_tmpl = format!("{}/%(title)s.%(ext)s", req.output_dir);
     args.push("-o".into());
     args.push(out_tmpl);
 
@@ -385,11 +519,13 @@ async fn start_download(
         .spawn()
         .map_err(|e| format!("เริ่มดาวน์โหลดไม่ได้: {}", e))?;
 
+    let pid = child.pid();
     {
         let mut map = state.jobs.lock().map_err(|_| "ล็อกสถานะไม่ได้".to_string())?;
         map.insert(
             req.id.clone(),
             ActiveJob {
+                pid,
                 child: Some(child),
                 action: None,
             },
@@ -405,54 +541,15 @@ async fn start_download(
 
         while let Some(event) = rx.recv().await {
             match event {
-                CommandEvent::Stdout(line_bytes) => {
-                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
-                    if let Some(fp) = line.strip_prefix("FILEPATH:") {
-                        final_filepath = fp.trim().to_string();
-                        continue;
-                    }
-                    if line.contains('|') {
-                        let parts: Vec<&str> = line.split('|').collect();
-                        if parts.len() >= 3 {
-                            let pct_str = parts
-                                .first()
-                                .copied()
-                                .unwrap_or("0")
-                                .trim()
-                                .trim_end_matches('%');
-                            let percent = pct_str.parse::<f64>().unwrap_or(0.0);
-                            if last_emit.elapsed() >= Duration::from_millis(160) || percent >= 100.0
-                            {
-                                last_emit = Instant::now();
-                                let _ = app_handle.emit(
-                                    "download-progress",
-                                    ProgressPayload {
-                                        id: job_id.clone(),
-                                        percent,
-                                        speed: parts
-                                            .get(1)
-                                            .copied()
-                                            .unwrap_or("")
-                                            .trim()
-                                            .to_string(),
-                                        eta: parts
-                                            .get(2)
-                                            .copied()
-                                            .unwrap_or("")
-                                            .trim()
-                                            .to_string(),
-                                        status: if percent >= 100.0 {
-                                            "merging".into()
-                                        } else {
-                                            "downloading".into()
-                                        },
-                                        message: String::new(),
-                                        file_path: String::new(),
-                                    },
-                                );
-                            }
-                        }
-                    }
+                CommandEvent::Stdout(bytes) | CommandEvent::Stderr(bytes) => {
+                    let line = String::from_utf8_lossy(&bytes);
+                    parse_and_emit(
+                        &line,
+                        &app_handle,
+                        &job_id,
+                        &mut last_emit,
+                        &mut final_filepath,
+                    );
                 }
                 CommandEvent::Terminated(payload) => {
                     let action = {
@@ -463,59 +560,34 @@ async fn start_download(
                             .and_then(|j| j.action)
                     };
 
-                    match action.as_deref() {
-                        Some("paused") => {
-                            let _ = app_handle.emit(
-                                "download-progress",
-                                ProgressPayload {
-                                    id: job_id.clone(),
-                                    percent: -1.0,
-                                    speed: String::new(),
-                                    eta: String::new(),
-                                    status: "paused".into(),
-                                    message: "หยุดชั่วคราว".into(),
-                                    file_path: String::new(),
-                                },
-                            );
-                        }
-                        Some("cancelled") => {
-                            let _ = app_handle.emit(
-                                "download-progress",
-                                ProgressPayload {
-                                    id: job_id.clone(),
-                                    percent: 0.0,
-                                    speed: String::new(),
-                                    eta: String::new(),
-                                    status: "cancelled".into(),
-                                    message: "ยกเลิกแล้ว".into(),
-                                    file_path: String::new(),
-                                },
-                            );
-                        }
-                        _ => {
-                            let ok = payload.code == Some(0);
-                            let _ = app_handle.emit(
-                                "download-progress",
-                                ProgressPayload {
-                                    id: job_id.clone(),
-                                    percent: if ok { 100.0 } else { 0.0 },
-                                    speed: String::new(),
-                                    eta: String::new(),
-                                    status: if ok { "done".into() } else { "error".into() },
-                                    message: if ok {
-                                        "เสร็จสมบูรณ์".into()
-                                    } else {
-                                        "ดาวน์โหลดไม่สำเร็จ".into()
-                                    },
-                                    file_path: if ok {
-                                        final_filepath.clone()
-                                    } else {
-                                        String::new()
-                                    },
-                                },
-                            );
-                        }
+                    if action.is_some() {
+                        // ส่งสถานะ paused / cancelled ไปแล้วตั้งแต่ตอนกดปุ่ม
+                        continue;
                     }
+
+                    let ok = payload.code == Some(0);
+                    let _ = app_handle.emit(
+                        "download-progress",
+                        ProgressPayload {
+                            id: job_id.clone(),
+                            percent: if ok { 100.0 } else { 0.0 },
+                            downloaded: String::new(),
+                            total: String::new(),
+                            speed: String::new(),
+                            eta: String::new(),
+                            status: if ok { "done".into() } else { "error".into() },
+                            message: if ok {
+                                "เสร็จสมบูรณ์".into()
+                            } else {
+                                "ดาวน์โหลดไม่สำเร็จ".into()
+                            },
+                            file_path: if ok {
+                                final_filepath.clone()
+                            } else {
+                                String::new()
+                            },
+                        },
+                    );
                 }
                 _ => {}
             }
