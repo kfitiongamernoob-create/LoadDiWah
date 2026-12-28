@@ -38,6 +38,8 @@
     outputDir: string;
     filePath?: string;
     percent: number;
+    downloaded?: string;
+    total?: string;
     speed: string;
     eta: string;
     status: "downloading" | "merging" | "paused" | "done" | "error" | "cancelled";
@@ -181,6 +183,10 @@
   }
 
   async function pauseJob(job: DownloadJob) {
+    jobs = jobs.map((j) =>
+      j.id === job.id ? { ...j, status: "paused", message: "หยุดชั่วคราว" } : j
+    );
+    saveJobsToStorage(jobs);
     try {
       await invoke("pause_download", { id: job.id });
     } catch (e: any) {
@@ -190,7 +196,7 @@
 
   async function resumeJob(job: DownloadJob) {
     jobs = jobs.map((j) =>
-      j.id === job.id ? { ...j, status: "downloading", speed: "กำลังโหลดต่อ...", eta: "--:--", message: "" } : j
+      j.id === job.id ? { ...j, status: "downloading", speed: "กำลังเชื่อมต่อ...", eta: "--:--", message: "" } : j
     );
     try {
       await invoke("start_download", {
@@ -213,13 +219,10 @@
   }
 
   async function cancelJob(job: DownloadJob) {
-    if (job.status === "paused") {
-      jobs = jobs.map((j) =>
-        j.id === job.id ? { ...j, status: "cancelled", message: "ยกเลิกแล้ว", percent: 0 } : j
-      );
-      saveJobsToStorage(jobs);
-      return;
-    }
+    jobs = jobs.map((j) =>
+      j.id === job.id ? { ...j, status: "cancelled", message: "ยกเลิกแล้ว", percent: 0 } : j
+    );
+    saveJobsToStorage(jobs);
     try {
       await invoke("cancel_download", { id: job.id });
     } catch (e: any) {
@@ -288,6 +291,8 @@
         outputDir: targetDir,
         filePath: "",
         percent: 0,
+        downloaded: "",
+        total: "",
         speed: "กำลังเริ่ม...",
         eta: "--:--",
         status: "downloading",
@@ -377,10 +382,16 @@
       let finishedNow = false;
       jobs = jobs.map((j) => {
         if (j.id !== p.id) return j;
+        // ถ้าผู้ใช้กดหยุดหรือยกเลิกไปแล้ว ไม่ให้ event เก่าที่ค้างในท่อมาทับ
+        if ((j.status === "paused" || j.status === "cancelled") && p.status === "downloading") {
+          return j;
+        }
         if (p.status === "done" && j.status !== "done") finishedNow = true;
         return {
           ...j,
           percent: p.percent >= 0 ? p.percent : j.percent,
+          downloaded: p.downloaded || j.downloaded,
+          total: p.total || j.total,
           speed: p.speed || j.speed,
           eta: p.eta || j.eta,
           status: p.status,
@@ -486,39 +497,51 @@
               <span class="tag">{job.quality}</span>
               <span class="tag">{job.format}</span>
               {#if job.status === "downloading"}
-                <span>{job.speed} • เหลือ {job.eta}</span>
+                <span class="live-stat">
+                  {#if job.downloaded && job.total}
+                    {job.downloaded} / {job.total} •
+                  {/if}
+                  {job.speed}
+                  {#if job.eta && job.eta !== "--:--"}
+                    • เหลือ {job.eta}
+                  {/if}
+                </span>
               {:else if job.status === "merging"}
                 <span>⚙️ กำลังรวมภาพและเสียง (Lossless)...</span>
               {:else if job.status === "paused"}
-                <span class="paused">⏸ หยุดชั่วคราว ({Math.round(job.percent)}%)</span>
+                <span class="paused">
+                  ⏸ หยุดชั่วคราว ({job.percent.toFixed(1)}%{job.downloaded && job.total ? ` • ${job.downloaded} / ${job.total}` : ""})
+                </span>
               {:else if job.status === "done"}
-                <span class="ok">✅ โหลดเสร็จแล้ว</span>
+                <span class="ok">✅ โหลดเสร็จแล้ว{job.total ? ` • ${job.total}` : ""}</span>
               {:else if job.status === "cancelled"}
                 <span class="muted">🚫 ยกเลิกแล้ว</span>
               {:else}
                 <span class="err">❌ {job.message}</span>
               {/if}
             </div>
-            <div class="bar-bg">
-              <div
-                class="bar-fill"
-                class:done={job.status === "done"}
-                class:paused-bar={job.status === "paused"}
-                style="width: {job.percent}%"
-              ></div>
-            </div>
+
+            {#if job.status === "downloading" || job.status === "merging" || job.status === "paused"}
+              <div class="bar-bg">
+                <div
+                  class="bar-fill"
+                  class:paused-bar={job.status === "paused"}
+                  style="width: {job.percent}%"
+                ></div>
+              </div>
+            {/if}
           </div>
 
           <div class="job-right">
             {#if job.status === "downloading" || job.status === "merging"}
-              <div class="pct">{Math.round(job.percent)}%</div>
-              <button class="ctrl-btn pause" onclick={() => pauseJob(job)} title="หยุดชั่วคราว">⏸</button>
-              <button class="ctrl-btn cancel" onclick={() => cancelJob(job)} title="ยกเลิกการโหลด">✕</button>
+              <div class="pct">{job.percent.toFixed(1)}%</div>
+              <button class="ctrl-btn pause" onclick={() => pauseJob(job)} title="หยุดชั่วคราวทันที">⏸</button>
+              <button class="ctrl-btn cancel" onclick={() => cancelJob(job)} title="ยกเลิกทันที">✕</button>
             {:else if job.status === "paused"}
               <button class="ctrl-btn resume" onclick={() => resumeJob(job)} title="โหลดต่อจากเดิม">▶ โหลดต่อ</button>
               <button class="ctrl-btn cancel" onclick={() => cancelJob(job)} title="ยกเลิก">✕</button>
             {:else if job.status === "done"}
-              <button class="open-btn" onclick={() => openJobFolder(job)} title="เปิดโฟลเดอร์และเลือกไฟล์คลิปนี้">
+              <button class="open-btn" onclick={() => openJobFolder(job)} title="เปิดโฟลเดอร์และตีกรอบเลือกไฟล์นี้">
                 📂 เปิดหาไฟล์
               </button>
             {:else}
@@ -707,22 +730,21 @@
   .thumb { width: 96px; height: 54px; object-fit: cover; border-radius: 10px; background: #000; }
   .job-info { flex: 1; min-width: 0; }
   .job-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 5px; }
-  .job-meta { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--sub); margin-bottom: 8px; flex-wrap: wrap; }
+  .job-meta { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--sub); flex-wrap: wrap; }
+  .live-stat { font-variant-numeric: tabular-nums; color: var(--text); opacity: 0.9; }
   .tag { background: rgba(255, 45, 85, 0.18); color: var(--accent); padding: 2px 7px; border-radius: 6px; font-weight: 600; }
   .ok { color: #30d158; font-weight: 600; }
   .err { color: #ff453a; font-weight: 600; }
   .paused { color: #ff9f0a; font-weight: 600; }
   .muted { color: var(--sub); font-weight: 600; }
-  .bar-bg { height: 6px; background: rgba(128, 128, 140, 0.22); border-radius: 999px; overflow: hidden; }
-  .bar-fill { height: 100%; background: linear-gradient(90deg, #ff2d55, #ff9f0a); border-radius: 999px; transition: width 0.16s linear; }
-  .bar-fill.done { background: #30d158; }
+  .bar-bg { height: 6px; background: rgba(128, 128, 140, 0.22); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #ff2d55, #ff9f0a); border-radius: 999px; transition: width 0.12s linear; }
   .bar-fill.paused-bar { background: #ff9f0a; opacity: 0.7; }
   .job-right { display: flex; align-items: center; gap: 6px; }
-  .pct { font-size: 13px; font-weight: 700; min-width: 38px; text-align: right; }
+  .pct { font-size: 13px; font-weight: 700; min-width: 48px; text-align: right; font-variant-numeric: tabular-nums; }
   .ctrl-btn {
     border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 700;
-    cursor: pointer; border: 1px solid var(--border); white-space: nowrap;
-    transition: transform 0.12s ease;
+    cursor: pointer; border: 1px solid var(--border); white-space: nowrap; transition: transform 0.12s ease;
   }
   .ctrl-btn:hover { transform: translateY(-1px); }
   .ctrl-btn.pause { background: rgba(255, 159, 10, 0.16); color: #ff9f0a; border-color: rgba(255, 159, 10, 0.35); }
