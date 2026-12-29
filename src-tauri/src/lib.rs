@@ -56,6 +56,7 @@ pub struct DownloadRequest {
     output_dir: String,
     speed_limit: String,
     browser: String,
+    #[serde(default)]
     cookies_file: String,
 }
 
@@ -304,9 +305,10 @@ async fn fetch_video_info(
     state: State<'_, DownloadManager>,
     url: String,
     browser: String,
-    cookies_file: String,
+    cookies_file: Option<String>,
 ) -> Result<VideoInfo, String> {
     let exe_dir = get_exe_dir();
+    let cookies_file = cookies_file.unwrap_or_default();
     let no_cookie_mode = cookies_file.trim().is_empty() && browser.trim().is_empty();
 
     let strategies: Vec<Option<&str>> = if no_cookie_mode {
