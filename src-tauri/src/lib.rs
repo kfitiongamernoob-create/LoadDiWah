@@ -22,6 +22,7 @@ struct ActiveJob {
 #[derive(Default)]
 struct DownloadManager {
     jobs: Mutex<HashMap<String, ActiveJob>>,
+    last_client: Mutex<Option<String>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -55,6 +56,7 @@ pub struct DownloadRequest {
     output_dir: String,
     speed_limit: String,
     browser: String,
+    cookies_file: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -101,6 +103,17 @@ fn get_exe_dir() -> String {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
         .unwrap_or_default()
+}
+
+fn push_cookie_args(args: &mut Vec<String>, cookies_file: &str, browser: &str) {
+    let cf = cookies_file.trim();
+    if !cf.is_empty() && Path::new(cf).exists() {
+        args.push("--cookies".into());
+        args.push(cf.to_string());
+    } else if !browser.trim().is_empty() {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.trim().to_string());
+    }
 }
 
 fn force_kill_tree(pid: u32, child: Option<CommandChild>) {
@@ -239,26 +252,34 @@ fn cancel_download(
     Ok(())
 }
 
-#[tauri::command]
-async fn fetch_video_info(
-    app: AppHandle,
-    url: String,
-    browser: String,
-) -> Result<VideoInfo, String> {
-    let exe_dir = get_exe_dir();
-    let mut args: Vec<String> = vec!["-J".into(), "--no-playlist".into()];
+async fn run_ytdlp_info(
+    app: &AppHandle,
+    url: &str,
+    exe_dir: &str,
+    cookies_file: &str,
+    browser: &str,
+    player_client: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut args: Vec<String> = vec![
+        "-J".into(),
+        "--no-playlist".into(),
+        "-4".into(),
+        "--sleep-requests".into(),
+        "1".into(),
+    ];
 
     if !exe_dir.is_empty() {
         args.push("--js-runtimes".into());
         args.push(format!("deno:{}\\deno.exe", exe_dir));
     }
 
-    if !browser.trim().is_empty() {
-        args.push("--cookies-from-browser".into());
-        args.push(browser.trim().to_string());
+    if let Some(pc) = player_client {
+        args.push("--extractor-args".into());
+        args.push(format!("youtube:player_client={}", pc));
     }
 
-    args.push(url);
+    push_cookie_args(&mut args, cookies_file, browser);
+    args.push(url.to_string());
 
     let output = app
         .shell()
@@ -270,12 +291,58 @@ async fn fetch_video_info(
         .await
         .map_err(|e| format!("ดึงข้อมูลคลิปไม่สำเร็จ: {}", e))?;
 
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ดึงข้อมูลคลิปไม่ได้: {}", err));
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
+}
+
+#[tauri::command]
+async fn fetch_video_info(
+    app: AppHandle,
+    state: State<'_, DownloadManager>,
+    url: String,
+    browser: String,
+    cookies_file: String,
+) -> Result<VideoInfo, String> {
+    let exe_dir = get_exe_dir();
+    let no_cookie_mode = cookies_file.trim().is_empty() && browser.trim().is_empty();
+
+    let strategies: Vec<Option<&str>> = if no_cookie_mode {
+        vec![
+            None,
+            Some("tv_downgraded,web_safari"),
+            Some("ios_producer,mweb"),
+        ]
+    } else {
+        vec![None]
+    };
+
+    let mut stdout_bytes: Option<Vec<u8>> = None;
+    let mut winning_client: Option<String> = None;
+    let mut last_err = String::new();
+
+    for strat in strategies {
+        match run_ytdlp_info(&app, &url, &exe_dir, &cookies_file, &browser, strat).await {
+            Ok(bytes) => {
+                stdout_bytes = Some(bytes);
+                winning_client = strat.map(|s| s.to_string());
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
     }
 
-    let json: Value = serde_json::from_slice(&output.stdout)
+    let stdout = stdout_bytes.ok_or_else(|| format!("ดึงข้อมูลคลิปไม่ได้: {}", last_err))?;
+
+    if let Ok(mut lc) = state.last_client.lock() {
+        *lc = winning_client;
+    }
+
+    let json: Value = serde_json::from_slice(&stdout)
         .map_err(|e| format!("แปลงข้อมูลคลิปไม่ได้: {}", e))?;
 
     let title = json["title"].as_str().unwrap_or("Untitled Video").to_string();
@@ -453,6 +520,9 @@ async fn start_download(
     let exe_dir = get_exe_dir();
 
     let mut args: Vec<String> = vec![
+        "-4".into(),
+        "--sleep-requests".into(),
+        "1".into(),
         "--progress".into(),
         "--newline".into(),
         "--no-playlist".into(),
@@ -471,10 +541,16 @@ async fn start_download(
         args.push(exe_dir);
     }
 
-    if !req.browser.trim().is_empty() {
-        args.push("--cookies-from-browser".into());
-        args.push(req.browser.trim().to_string());
+    if req.cookies_file.trim().is_empty() && req.browser.trim().is_empty() {
+        if let Ok(lc) = state.last_client.lock() {
+            if let Some(pc) = lc.as_deref() {
+                args.push("--extractor-args".into());
+                args.push(format!("youtube:player_client={}", pc));
+            }
+        }
     }
+
+    push_cookie_args(&mut args, &req.cookies_file, &req.browser);
 
     let out_tmpl = format!("{}/%(title)s.%(ext)s", req.output_dir);
     args.push("-o".into());
